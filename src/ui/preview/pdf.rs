@@ -114,6 +114,16 @@ impl PreviewState {
             viewer.follow_width(scroll);
             glib::ControlFlow::Continue
         });
+        if first.page > 0
+            && let Ok(page_pos) = u32::try_from(first.page)
+        {
+            let list_for_scroll = list.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(list) = list_for_scroll.upgrade() {
+                    list.scroll_to(page_pos, gtk::ListScrollFlags::NONE, None);
+                }
+            });
+        }
         self.content.append(&scroll);
     }
 }

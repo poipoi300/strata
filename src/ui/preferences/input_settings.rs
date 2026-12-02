@@ -23,6 +23,24 @@ impl PreferenceManager {
         self.save_preferences();
     }
 
+    pub fn content_search_enabled(&self) -> bool {
+        self.preferences.borrow().content_search_enabled
+    }
+
+    pub fn set_content_search_enabled(&self, enabled: bool) {
+        self.preferences.borrow_mut().content_search_enabled = enabled;
+        self.save_preferences();
+    }
+
+    pub fn search_content_mode(&self) -> bool {
+        self.preferences.borrow().search_content_mode
+    }
+
+    pub fn set_search_content_mode(&self, enabled: bool) {
+        self.preferences.borrow_mut().search_content_mode = enabled;
+        self.save_preferences();
+    }
+
     pub fn search_exclusions(&self) -> Vec<String> {
         self.preferences.borrow().search_exclusions.clone()
     }

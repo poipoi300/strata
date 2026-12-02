@@ -197,6 +197,8 @@ struct PreviewState {
     sizing: layout::SplitSizing,
     current: RefCell<Option<FileEntry>>,
     current_depth: Cell<Option<usize>>,
+    pending_pdf_page: Cell<Option<i32>>,
+    pending_seek_us: Cell<Option<i64>>,
     pending_show: RefCell<Option<glib::SourceId>>,
     load: RefCell<Option<LoadHandle>>,
     loading_delay: RefCell<Option<glib::SourceId>>,
@@ -263,6 +265,24 @@ impl PreviewDrawer {
         } else {
             self.state.clear_target();
         }
+    }
+
+    pub fn show_at(
+        &self,
+        entry: FileEntry,
+        depth: Option<usize>,
+        page: Option<u32>,
+        position: Option<Duration>,
+    ) {
+        self.state
+            .pending_pdf_page
+            .set(page.filter(|p| *p > 0).map(|p| (p - 1) as i32));
+        self.state.pending_seek_us.set(
+            position
+                .filter(|dur| !dur.is_zero())
+                .map(|dur| dur.as_micros().min(i64::MAX as u128) as i64),
+        );
+        self.show(entry, depth);
     }
 
     pub fn show_after_focus_change(&self, entry: FileEntry, depth: Option<usize>) {

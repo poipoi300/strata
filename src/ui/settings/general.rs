@@ -376,11 +376,54 @@ fn append_browsing_options(content: &gtk::Box, manager: &Rc<PreferenceManager>) 
             read: PreferenceManager::search_open_files_directly,
             write: PreferenceManager::set_search_open_files_directly,
         },
+        PreferenceSwitch {
+            title: "Content search",
+            description: "Search inside PDFs, notes, images, audio, and video via the optional media-index service.",
+            read: PreferenceManager::content_search_enabled,
+            write: PreferenceManager::set_content_search_enabled,
+        },
     ] {
         append_preference_switch(&search, manager, switch);
     }
+    append_content_search_status(&search, manager);
     append_search_limit_options(&search, manager);
     append_search_exclusions_option(&search, manager);
+}
+
+fn append_content_search_status(content: &gtk::Box, manager: &Rc<PreferenceManager>) {
+    let status_label = gtk::Label::new(Some(&crate::i18n::tr("Checking media-index status…")));
+    status_label.add_css_class("settings-option-description");
+    status_label.set_xalign(0.0);
+    status_label.set_wrap(true);
+    status_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    let row = super::control_row(
+        "media-index status",
+        "Strata starts nothing in the background and connects only when searching contents.",
+        &status_label,
+    );
+    super::indent_row(&row);
+    manager.bind_preference(
+        &row,
+        PreferenceManager::content_search_enabled,
+        |widget, enabled| {
+            widget.set_visible(enabled);
+        },
+    );
+    content.append(&row);
+
+    let weak_label = status_label.downgrade();
+    let (tx, rx) = futures_channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let client = crate::services::content_search::ContentSearchClient::default();
+        let _ = tx.send(client.status().summary_line());
+    });
+    glib::MainContext::default().spawn_local(async move {
+        if let Ok(summary) = rx.await
+            && let Some(label) = weak_label.upgrade()
+        {
+            label.set_text(&summary);
+        }
+    });
 }
 
 fn append_folder_view_options(content: &gtk::Box, manager: &Rc<PreferenceManager>) {

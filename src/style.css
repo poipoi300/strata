@@ -823,6 +823,49 @@ button.appearance-density-snap:focus-visible {
   color: @strata_accent;
 }
 
+.search-mode-switch {
+  background: alpha(@strata_bg, 0.35);
+  border: 1px solid alpha(@strata_border, 0.45);
+  border-radius: 6px;
+  padding: 2px;
+}
+
+.search-mode-button {
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  box-shadow: none;
+  color: @strata_dim_text;
+  font-size: 0.8em;
+  font-weight: 550;
+  min-height: 22px;
+  padding: 2px 9px;
+}
+
+.search-mode-button:hover {
+  color: @strata_text;
+}
+
+.search-mode-button.active {
+  background: alpha(@strata_accent, 0.22);
+  color: @strata_text;
+}
+
+.search-result-badge {
+  background: alpha(@strata_accent, 0.18);
+  border-radius: 4px;
+  color: @strata_accent;
+  font-size: 0.74em;
+  font-weight: 600;
+  padding: 1px 6px;
+}
+
+.search-result-snippet {
+  color: @strata_text;
+  font-size: 0.86em;
+  opacity: 0.86;
+}
+
 .search-status {
   color: @strata_dim_text;
   padding: 28px 24px;

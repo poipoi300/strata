@@ -64,39 +64,42 @@ pub(in crate::ui) fn launch(
     )
 }
 
-pub(in crate::ui) fn launch_at(
+pub(in crate::ui) fn launch_at_target(
     app: &gio::AppInfo,
     file: &gio::File,
     content_type: &str,
     position: Option<std::time::Duration>,
+    page: Option<u32>,
     context: Option<&impl IsA<gio::AppLaunchContext>>,
 ) -> Result<(), glib::Error> {
     let files = std::slice::from_ref(file);
     let content_types = [content_type.to_owned()];
-    let timed = position
-        .and_then(|position| {
-            let exec = app.commandline()?;
-            command_line_at(&exec.to_string_lossy(), position.as_secs_f64())
-        })
-        .and_then(|command_line| {
-            let mut flags = if app.supports_uris() {
-                gio::AppInfoCreateFlags::SUPPORTS_URIS
-            } else {
-                gio::AppInfoCreateFlags::NONE
-            };
-            if app
-                .downcast_ref::<gio_unix::DesktopAppInfo>()
-                .is_some_and(|desktop| desktop.boolean("StartupNotify"))
-            {
-                flags |= gio::AppInfoCreateFlags::SUPPORTS_STARTUP_NOTIFICATION;
-            }
-            gio::AppInfo::create_from_commandline(command_line, Some(app.name().as_str()), flags)
-                .ok()
-        });
-    if let Some(timed) = timed
+    let targeted_cmd = app.commandline().and_then(|exec| {
+        let exec_str = exec.to_string_lossy();
+        if let Some(page) = page.filter(|page| *page > 0) {
+            command_line_for_page(&exec_str, page)
+        } else {
+            position.and_then(|position| command_line_at(&exec_str, position.as_secs_f64()))
+        }
+    });
+    let targeted = targeted_cmd.and_then(|command_line| {
+        let mut flags = if app.supports_uris() {
+            gio::AppInfoCreateFlags::SUPPORTS_URIS
+        } else {
+            gio::AppInfoCreateFlags::NONE
+        };
+        if app
+            .downcast_ref::<gio_unix::DesktopAppInfo>()
+            .is_some_and(|desktop| desktop.boolean("StartupNotify"))
+        {
+            flags |= gio::AppInfoCreateFlags::SUPPORTS_STARTUP_NOTIFICATION;
+        }
+        gio::AppInfo::create_from_commandline(command_line, Some(app.name().as_str()), flags).ok()
+    });
+    if let Some(targeted) = targeted
         && launch_with_recent_registration(
             app,
-            &timed,
+            &targeted,
             files,
             &content_types,
             context,
@@ -162,6 +165,46 @@ fn start_arguments(player: &str, seconds: f64) -> Option<Vec<String>> {
         "mplayer" => vec!["-ss".to_owned(), seconds],
         _ => return None,
     })
+}
+
+fn page_arguments(viewer: &str, page: u32) -> Option<Vec<String>> {
+    let page = page.to_string();
+    Some(match viewer {
+        "evince" | "org.gnome.Evince" | "papers" | "org.gnome.Papers" | "atril"
+        | "org.mate.atril" => vec![format!("--page-index={page}")],
+        "zathura" | "org.pwmt.zathura" => vec![format!("--page={page}")],
+        "okular" | "org.kde.okular" => vec!["-p".to_owned(), page],
+        "sioyek" => vec!["--page".to_owned(), page],
+        "llpp" => vec!["-page".to_owned(), page],
+        _ => return None,
+    })
+}
+
+pub(super) fn command_line_for_page(exec: &str, page: u32) -> Option<String> {
+    if page == 0 {
+        return None;
+    }
+    let tokens: Vec<String> = glib::shell_parse_argv(exec)
+        .ok()?
+        .into_iter()
+        .map(|token| token.to_string_lossy().into_owned())
+        .collect();
+    let arguments = page_arguments(&player_name(&tokens)?, page)?;
+    let insert_at = tokens
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, token)| is_placeholder(token) || *token == "--")
+        .map_or(tokens.len(), |(index, _)| index);
+    let mut tokens = tokens;
+    tokens.splice(insert_at..insert_at, arguments);
+    Some(
+        tokens
+            .iter()
+            .map(|token| shell_token(token))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 pub(super) fn command_line_at(exec: &str, seconds: f64) -> Option<String> {

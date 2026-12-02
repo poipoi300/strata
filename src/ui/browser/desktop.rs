@@ -36,6 +36,16 @@ pub(in crate::ui) fn open_location_at(
     parent: &impl IsA<gtk::Widget>,
     browser: &Rc<Browser>,
 ) {
+    open_location_target(location, position, None, parent, browser);
+}
+
+pub(in crate::ui) fn open_location_target(
+    location: &Location,
+    position: Option<std::time::Duration>,
+    page: Option<u32>,
+    parent: &impl IsA<gtk::Widget>,
+    browser: &Rc<Browser>,
+) {
     if is_trash_location(location) {
         show_error_dialog(
             parent,
@@ -72,11 +82,12 @@ pub(in crate::ui) fn open_location_at(
                 app: Some(app),
                 ..
             }) => {
-                let result = crate::ui::open_with::launch_at(
+                let result = crate::ui::open_with::launch_at_target(
                     &app,
                     &file,
                     &content_type,
                     position,
+                    page,
                     Some(&context),
                 );
                 if let Some(parent) = parent.upgrade() {

@@ -21,13 +21,28 @@ impl PreviewState {
         let handed_off = self.handed_off.borrow().as_ref() == Some(&preview.entry.location);
         source.audio_only = family == Some(MediaFamily::Audio);
         let preferences = super::super::preferences::PreferenceManager::shared();
-        let starts_at_zero = is_gif || crate::services::is_raw_video_stream(&preview.content_type);
+        let pending_seek_us = self.pending_seek_us.take().filter(|us| *us > 0);
+        let starts_at_zero = is_gif
+            || pending_seek_us.is_some()
+            || crate::services::is_raw_video_stream(&preview.content_type);
         let start_percent = if starts_at_zero {
             0
         } else {
             preferences.preview_video_start()
         };
         let media = self.open_media_stream(source.clone(), start_percent);
+        if let Some(target_us) = pending_seek_us {
+            if media.is_prepared() {
+                media.seek(target_us);
+            } else {
+                let sought = Rc::new(Cell::new(false));
+                media.connect_prepared_notify(move |media| {
+                    if media.is_prepared() && !sought.replace(true) {
+                        media.seek(target_us);
+                    }
+                });
+            }
+        }
         if is_gif {
             media.set_loop(true);
         } else {
