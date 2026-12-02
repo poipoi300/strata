@@ -9,7 +9,7 @@ use std::{
 use gtk::{gdk, glib, prelude::*};
 
 use super::{SearchState, record_interaction, reveal_result, show_coverage};
-use crate::services::{SearchCoverage, SearchItem};
+use crate::services::{SearchCoverage, SearchItem, content_search::ContentHit};
 
 type RowsByPath = HashMap<PathBuf, (SearchItem, gtk::ListBoxRow)>;
 type ThumbnailChange = (
@@ -90,6 +90,175 @@ fn focused_result_path(
             .filter(|focused| **focused == row || focused.is_ancestor(&row))
             .map(|_| item.path.clone())
     })
+}
+
+pub(super) fn render_content_results(
+    state: &Rc<SearchState>,
+    hits: Vec<ContentHit>,
+    searching: bool,
+) {
+    let query = state.field.text().trim().to_owned();
+    let selected_path = state
+        .list
+        .selected_row()
+        .and_then(|row| usize::try_from(row.index()).ok())
+        .and_then(|index| {
+            state
+                .content_hits
+                .borrow()
+                .get(index)
+                .map(|hit| hit.path.clone())
+        });
+    let query_changed = state.rendered_query.borrow().as_str() != query;
+
+    state.reconciling_results.set(true);
+    state.visible_results.borrow_mut().clear();
+    state.positions.borrow_mut().clear();
+    state.requested_thumbnails.borrow_mut().clear();
+    while let Some(child) = state.list.first_child() {
+        crate::ui::thumbnail::cancel_thumbnails_in(&child);
+        state.list.remove(&child);
+    }
+
+    let mut ordered_positions = HashMap::with_capacity(hits.len());
+    for (position, hit) in hits.iter().enumerate() {
+        let row = content_result_row(state, hit);
+        state.list.append(&row);
+        ordered_positions.insert(row, position);
+    }
+    state.positions.replace(ordered_positions);
+    state.content_hits.replace(hits);
+    state.rendered_query.replace(query);
+    state.list.invalidate_sort();
+    state.reconciling_results.set(false);
+
+    let count = state.content_hits.borrow().len();
+    state.truncated_hint.set_visible(false);
+    state
+        .results
+        .set_visible_child_name(if count > 0 { "results" } else { "status" });
+    if count == 0 {
+        state.status.set_text(&crate::i18n::tr(if searching {
+            "Searching contents…"
+        } else {
+            "No matching file contents"
+        }));
+    } else {
+        let target_idx = if query_changed {
+            0
+        } else {
+            selected_path
+                .as_ref()
+                .and_then(|path| {
+                    state
+                        .content_hits
+                        .borrow()
+                        .iter()
+                        .position(|hit| &hit.path == path)
+                })
+                .unwrap_or(0)
+        };
+        state
+            .list
+            .select_row(state.list.row_at_index(target_idx as i32).as_ref());
+    }
+}
+
+fn content_result_row(state: &Rc<SearchState>, hit: &ContentHit) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.add_css_class("search-result");
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let icon = crate::ui::thumbnail::ThumbnailSlot::new(19);
+    icon.add_css_class("search-result-thumbnail");
+    let fallback = crate::ui::browser::icon_for_name(&hit.name);
+    crate::ui::thumbnail::show_customized_icon(&icon, &hit.path, fallback, 19);
+    content.append(&icon);
+
+    let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    labels.set_hexpand(true);
+
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let name = result_label(&hit.name, "search-result-name");
+    name.set_hexpand(true);
+    header.append(&name);
+    if let Some(badge_text) = hit.location_badge() {
+        let badge = gtk::Label::new(Some(&badge_text));
+        badge.add_css_class("search-result-badge");
+        badge.set_valign(gtk::Align::Center);
+        header.append(&badge);
+    }
+    labels.append(&header);
+
+    if let Some(markup) = hit.snippet_pango_markup() {
+        let snippet = gtk::Label::new(None);
+        snippet.set_markup(&markup);
+        snippet.add_css_class("search-result-snippet");
+        snippet.set_xalign(0.0);
+        snippet.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        snippet.set_single_line_mode(true);
+        labels.append(&snippet);
+    }
+
+    let full_path = hit.path.to_string_lossy();
+    crate::ui::accessibility::set_label(&row, &full_path);
+    let path = result_label(&full_path, "search-result-path");
+    labels.append(&path);
+    content.append(&labels);
+    row.set_child(Some(&content));
+    install_content_result_menu(state, &row, hit);
+    row
+}
+
+fn install_content_result_menu(state: &Rc<SearchState>, row: &gtk::ListBoxRow, hit: &ContentHit) {
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_SECONDARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = Rc::downgrade(state);
+    let path = hit.path.clone();
+    click.connect_pressed(move |gesture, _, x, y| {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        if let Some(state) = weak.upgrade()
+            && let Some(row) = gesture.widget().and_downcast::<gtk::ListBoxRow>()
+        {
+            show_content_result_menu(&state, &row, path.clone(), (x, y));
+        }
+    });
+    row.add_controller(click);
+}
+
+fn show_content_result_menu(
+    state: &Rc<SearchState>,
+    row: &gtk::ListBoxRow,
+    path: PathBuf,
+    (x, y): (f64, f64),
+) {
+    use crate::ui::browser::context_menu::{
+        context_menu_option, context_menu_popover, show_context_popover,
+    };
+
+    super::close_result_menu(state);
+    record_interaction(state);
+    state.list.select_row(Some(row));
+    let content = crate::ui::accessibility::menu_box();
+    content.add_css_class("folder-context-menu");
+    let reveal = context_menu_option(
+        crate::assets::icons::FOLDER_OPEN,
+        "Open containing folder",
+        crate::ui::shortcut_reference::ContextHint::ContainingFolder,
+    );
+    reveal.set_sensitive(path.parent().is_some());
+    content.append(&reveal);
+    let (popover, scroll) = context_menu_popover(&content);
+    popover.add_css_class("folder-context-popover");
+    popover.connect_closed(|popover| popover.unparent());
+    let weak = Rc::downgrade(state);
+    reveal.connect_clicked(move |_| {
+        if let Some(state) = weak.upgrade() {
+            super::reveal_content_path(&state, path.clone());
+        }
+    });
+    show_context_popover(&popover, &scroll, row.upcast_ref(), x, y);
+    state.context_menu.replace(Some(popover));
 }
 
 pub(super) fn render_results(

@@ -149,6 +149,10 @@ pub(in crate::ui) struct Preferences {
     video_preview_backend: String,
     #[serde(default)]
     search_open_files_directly: bool,
+    #[serde(default = "default_enabled")]
+    content_search_enabled: bool,
+    #[serde(default)]
+    search_content_mode: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     search_exclusions: Vec<String>,
     #[serde(default = "default_search_time_limit")]

@@ -86,9 +86,11 @@ impl PreviewState {
         self.set_enabled(true);
         let reopening = self.closing.replace(false);
         let was_open = (self.revealer.reveals_child() && !reopening) || self.sizing.is_suspended();
+        let has_target =
+            self.pending_pdf_page.get().is_some() || self.pending_seek_us.get().is_some();
         let already_showing =
             self.current.borrow().as_ref() == Some(&entry) && self.current_request.get().is_some();
-        let reload = !was_open || !already_showing;
+        let reload = !was_open || !already_showing || has_target;
         let split = self.split.borrow().clone();
         if let Some(split) = split.as_ref()
             && (!self.can_show_in(split) || self.sizing.is_suspended())
@@ -101,7 +103,8 @@ impl PreviewState {
             self.open_drawer(split.as_ref());
         }
         if reload {
-            self.load(entry, 0);
+            let initial_page = self.pending_pdf_page.take().unwrap_or(0);
+            self.load(entry, initial_page);
         }
     }
 

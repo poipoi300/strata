@@ -312,6 +312,8 @@ impl PreviewState {
             sizing: layout::SplitSizing::default(),
             current: RefCell::new(None),
             current_depth: Cell::new(None),
+            pending_pdf_page: Cell::new(None),
+            pending_seek_us: Cell::new(None),
             pending_show: RefCell::new(None),
             load: RefCell::new(None),
             loading_delay: RefCell::new(None),

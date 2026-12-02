@@ -7,7 +7,7 @@ use gtk::prelude::*;
 use crate::{
     app::{Browser, BrowserEvent},
     model::{EntryKind, FileEntry, Location, MetadataValue},
-    services::{NavigationHistory, SearchItem},
+    services::{NavigationHistory, SearchItem, content_search::ContentHit},
     ui::{
         browser::BrowserView, preferences::PreferenceManager, preview::PreviewDrawer,
         search::SearchDialog,
@@ -50,7 +50,24 @@ pub(super) fn install(
             browser.reveal_location(Location::local(item.path));
         }
     });
+    let content_browser = content.browser.downgrade();
+    let content_preview = content.preview.clone();
+    let content_preferences = preferences.clone();
+    let activate_content = Rc::new(move |hit: ContentHit| {
+        if let Some(browser) = content_browser.upgrade() {
+            activate_content_result(&browser, &content_preview, &content_preferences, hit);
+        }
+    });
+    let reveal_content_browser = content.browser.downgrade();
+    let reveal_content_preview = content.preview.clone();
+    let reveal_content = Rc::new(move |path: std::path::PathBuf| {
+        reveal_content_preview.clear_target();
+        if let Some(browser) = reveal_content_browser.upgrade() {
+            browser.reveal_location(Location::local(path));
+        }
+    });
     let dialog = SearchDialog::new(activate, reveal, dismiss);
+    dialog.set_content_handlers(activate_content, reveal_content);
     content.overlay.add_overlay(&dialog.widget());
     let toggle = toggle_handler(dialog.clone(), content, preferences);
     let clicked_search = toggle.clone();
@@ -202,6 +219,52 @@ fn activate_result(
                 recent_uri: None,
             },
             controller.active_depth(),
+        );
+    }
+    browser.reveal_location(location);
+}
+
+fn activate_content_result(
+    browser: &BrowserView,
+    preview: &PreviewDrawer,
+    preferences: &PreferenceManager,
+    hit: ContentHit,
+) {
+    let controller = browser.browser();
+    let location = Location::local(hit.path.clone());
+    let start_position = hit.start_position();
+    if preferences.search_open_files_directly() {
+        let parent = browser.widget();
+        crate::ui::browser::open_location_target(
+            &location,
+            start_position,
+            hit.page,
+            &parent,
+            &controller,
+        );
+    } else {
+        preview.show_at(
+            FileEntry {
+                location: location.clone(),
+                native_name: hit.path.file_name().unwrap_or_default().to_os_string(),
+                thumbnail_path: None,
+                display_name: hit.name,
+                kind: EntryKind::File,
+                size: MetadataValue::Unknown,
+                modified_unix_seconds: MetadataValue::Unknown,
+                created_unix_seconds: MetadataValue::Unknown,
+                recent_unix_seconds: MetadataValue::Unknown,
+                is_hidden: false,
+                mode: MetadataValue::Unknown,
+                image_dimensions: MetadataValue::Unknown,
+                child_count: MetadataValue::Unknown,
+                duration_seconds: MetadataValue::Unknown,
+                listable: MetadataValue::Unknown,
+                recent_uri: None,
+            },
+            controller.active_depth(),
+            hit.page,
+            start_position,
         );
     }
     browser.reveal_location(location);

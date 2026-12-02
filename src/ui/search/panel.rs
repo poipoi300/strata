@@ -14,12 +14,16 @@ pub(super) struct SearchWidgets {
     pub(super) layer: gtk::Box,
     pub(super) panel: gtk::Box,
     pub(super) field: gtk::Entry,
+    pub(super) mode_switch: gtk::Box,
+    pub(super) names_button: gtk::Button,
+    pub(super) contents_button: gtk::Button,
     pub(super) indexing_spinner: gtk::Spinner,
     pub(super) list: gtk::ListBox,
     pub(super) positions: Rc<RefCell<HashMap<gtk::ListBoxRow, usize>>>,
     pub(super) scroller: gtk::ScrolledWindow,
     pub(super) results: gtk::Stack,
     pub(super) status: gtk::Label,
+    pub(super) mode_hint: gtk::Label,
     pub(super) truncated_hint: gtk::Box,
 }
 
@@ -27,7 +31,8 @@ impl SearchWidgets {
     pub(super) fn build() -> Self {
         let layer = search_layer();
         let panel = search_panel();
-        let (search_bar, field, indexing_spinner) = search_bar();
+        let (search_bar, field, mode_switch, names_button, contents_button, indexing_spinner) =
+            search_bar();
         panel.append(&search_bar);
         let status = status_label();
         let (list, positions) = results_list();
@@ -40,19 +45,23 @@ impl SearchWidgets {
         scroller.add_css_class("search-results-scroll");
         let results = results_stack(&status, &scroller);
         panel.append(&results);
-        let (footer, truncated_hint) = search_footer();
+        let (footer, mode_hint, truncated_hint) = search_footer();
         panel.append(&footer);
         crate::ui::modal::layout::install(&layer, &panel);
         Self {
             layer,
             panel,
             field,
+            mode_switch,
+            names_button,
+            contents_button,
             indexing_spinner,
             list,
             positions,
             scroller,
             results,
             status,
+            mode_hint,
             truncated_hint,
         }
     }
@@ -82,7 +91,14 @@ fn search_panel() -> gtk::Box {
     panel
 }
 
-fn search_bar() -> (gtk::Box, gtk::Entry, gtk::Spinner) {
+fn search_bar() -> (
+    gtk::Box,
+    gtk::Entry,
+    gtk::Box,
+    gtk::Button,
+    gtk::Button,
+    gtk::Spinner,
+) {
     let search_bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     search_bar.add_css_class("search-bar");
     search_bar.append(&crate::assets::primary_icon(
@@ -96,6 +112,17 @@ fn search_bar() -> (gtk::Box, gtk::Entry, gtk::Spinner) {
     field.add_css_class("search-field");
     crate::ui::accessibility::set_label(&field, &crate::i18n::tr("Search files and folders…"));
     search_bar.append(&field);
+
+    let mode_switch = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    mode_switch.add_css_class("search-mode-switch");
+    mode_switch.set_valign(gtk::Align::Center);
+    let names_button = mode_button(&crate::i18n::tr("Names"));
+    names_button.add_css_class("active");
+    let contents_button = mode_button(&crate::i18n::tr("Contents"));
+    mode_switch.append(&names_button);
+    mode_switch.append(&contents_button);
+    search_bar.append(&mode_switch);
+
     let indexing_spinner = gtk::Spinner::new();
     indexing_spinner.add_css_class("search-indexing-spinner");
     crate::ui::accessibility::set_description(
@@ -105,7 +132,22 @@ fn search_bar() -> (gtk::Box, gtk::Entry, gtk::Spinner) {
     indexing_spinner.set_valign(gtk::Align::Center);
     indexing_spinner.set_visible(false);
     search_bar.append(&indexing_spinner);
-    (search_bar, field, indexing_spinner)
+    (
+        search_bar,
+        field,
+        mode_switch,
+        names_button,
+        contents_button,
+        indexing_spinner,
+    )
+}
+
+fn mode_button(label: &str) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    button.add_css_class("search-mode-button");
+    button.set_focusable(false);
+    button.set_can_focus(false);
+    button
 }
 
 fn status_label() -> gtk::Label {
@@ -167,7 +209,7 @@ fn icon_hint(icon: &str, label: &gtk::Label) -> gtk::Box {
     hint
 }
 
-fn search_footer() -> (gtk::Box, gtk::Box) {
+fn search_footer() -> (gtk::Box, gtk::Label, gtk::Box) {
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 18);
     footer.add_css_class("search-footer");
     let navigation = followed_hint(
@@ -191,9 +233,12 @@ fn search_footer() -> (gtk::Box, gtk::Box) {
     );
     reveal_hint.add_css_class("search-hint");
     footer.append(&reveal_hint);
+    let mode_hint = hint_label(&crate::i18n::tr("Tab  Names / Contents"));
+    mode_hint.add_css_class("search-hint");
+    footer.append(&mode_hint);
     let truncated_hint = truncated_hint();
     footer.append(&truncated_hint);
-    (footer, truncated_hint)
+    (footer, mode_hint, truncated_hint)
 }
 
 fn truncated_hint() -> gtk::Box {

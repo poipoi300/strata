@@ -43,6 +43,31 @@ fn known_players_get_a_start_option_before_their_file_arguments() {
     ] {
         assert_eq!(command_line_at(exec, 90.5).as_deref(), expected, "{exec:?}");
     }
+    for (exec, expected) in [
+        ("evince %U", Some("evince --page-index=4 %U")),
+        (
+            "/usr/bin/papers %U",
+            Some("/usr/bin/papers --page-index=4 %U"),
+        ),
+        ("zathura %f", Some("zathura --page=4 %f")),
+        ("okular %U", Some("okular -p 4 %U")),
+        ("sioyek %f", Some("sioyek --page 4 %f")),
+        (
+            "/usr/bin/flatpak run --file-forwarding org.gnome.Evince @@u %U @@",
+            Some(
+                "/usr/bin/flatpak run --file-forwarding org.gnome.Evince --page-index=4 @@u %U @@",
+            ),
+        ),
+        ("firefox %u", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            command_line_for_page(exec, 4).as_deref(),
+            expected,
+            "{exec:?}"
+        );
+    }
+    assert_eq!(command_line_for_page("evince %U", 0), None);
 }
 
 #[test]

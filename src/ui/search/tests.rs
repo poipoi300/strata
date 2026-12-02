@@ -724,6 +724,135 @@ fn global_search_reads_saved_limits_before_settings_and_on_each_invocation() {
     );
 }
 
+#[test]
+fn content_search_tab_mode_and_socket_results_work_and_remember_choice() {
+    crate::test_support::gtk_test(
+        "ui::search::tests::content_search_tab_mode_and_socket_results_work_and_remember_choice",
+        || {
+            use crate::services::content_search::ContentSearchClient;
+            use std::{
+                io::{BufRead, BufReader, Write},
+                os::unix::net::UnixListener,
+                sync::{Arc, Mutex},
+            };
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("vault");
+            std::fs::create_dir(&root).expect("vault dir");
+            let pdf_path = root.join("invoice.pdf");
+            std::fs::write(&pdf_path, b"%PDF-1.4\n").expect("pdf stub");
+
+            let sock_path = dir.path().join("media-index.sock");
+            let listener = UnixListener::bind(&sock_path).expect("bind mock media-index socket");
+            let seen_modes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let seen_modes_server = seen_modes.clone();
+            let pdf_for_server = pdf_path.to_string_lossy().into_owned();
+            let server = std::thread::spawn(move || {
+                for stream in listener.incoming().take(4) {
+                    let Ok(mut stream) = stream else { break };
+                    let Ok(cloned) = stream.try_clone() else {
+                        break;
+                    };
+                    let mut reader = BufReader::new(cloned);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let req: serde_json::Value =
+                        serde_json::from_str(&line).expect("valid request json");
+                    let reply = match req["cmd"].as_str() {
+                        Some("status") => serde_json::json!({
+                            "protocol_version": 1,
+                            "ok": true,
+                            "indexing": {"state": "idle", "indexed_files": 5, "indexed_units": 9, "roots": []},
+                            "backend": {"model_id": "stub"}
+                        }),
+                        Some("search") => {
+                            let mode = req["mode"].as_str().unwrap_or("hybrid").to_owned();
+                            seen_modes_server.lock().expect("lock").push(mode.clone());
+                            serde_json::json!({
+                                "protocol_version": 1,
+                                "ok": true,
+                                "mode": mode,
+                                "hits": [{
+                                    "path": pdf_for_server,
+                                    "kind": "pdf",
+                                    "score": 0.95,
+                                    "page": 2,
+                                    "box": [0.1, 0.1, 0.8, 0.4],
+                                    "time_range": null,
+                                    "snippet": "Invoice <mark>SCANNED4820</mark>"
+                                }]
+                            })
+                        }
+                        _ => serde_json::json!({"ok": false}),
+                    };
+                    let mut out = serde_json::to_vec(&reply).expect("encode reply");
+                    out.push(b'\n');
+                    let _ = stream.write_all(&out);
+                }
+            });
+
+            let activated = Rc::new(RefCell::new(None));
+            let activated_out = activated.clone();
+            let dialog = SearchDialog::new(Rc::new(|_| {}), Rc::new(|_| {}), Rc::new(|| {}));
+            dialog.set_content_client_for_test(ContentSearchClient::new(sock_path));
+            dialog.set_content_handlers(
+                Rc::new(move |hit| {
+                    activated_out.replace(Some(hit));
+                }),
+                Rc::new(|_| {}),
+            );
+            let window = gtk::Window::builder().child(&dialog.widget()).build();
+            window.present();
+
+            dialog.show(vec![root.clone()], false);
+            assert_eq!(dialog.state.palette_mode.get(), PaletteMode::Names);
+
+            // Switch to Contents mode via switch_mode (same path as Tab key) and verify persistence.
+            switch_mode(&dialog.state, PaletteMode::Contents);
+            assert_eq!(dialog.state.palette_mode.get(), PaletteMode::Contents);
+            assert!(dialog.state.preferences.search_content_mode());
+
+            dialog.state.field.set_text("SCANNED4820");
+            wait_until(|| {
+                !dialog.state.content_hits.borrow().is_empty()
+                    && seen_modes
+                        .lock()
+                        .expect("lock")
+                        .iter()
+                        .any(|m| m == "hybrid")
+            });
+
+            let modes = seen_modes.lock().expect("lock").clone();
+            assert!(
+                modes.iter().any(|m| m == "fts"),
+                "exact FTS runs first: {modes:?}"
+            );
+            assert!(
+                modes.iter().any(|m| m == "hybrid"),
+                "hybrid follows after pause: {modes:?}"
+            );
+
+            // Activating selected row delivers ContentHit with page 2.
+            assert!(activate_selected(&dialog.state));
+            let hit = activated.borrow().clone().expect("activated content hit");
+            assert_eq!(hit.path, pdf_path);
+            assert_eq!(hit.page, Some(2));
+
+            // Re-opening remembers Contents mode.
+            dialog.show(vec![root], false);
+            assert_eq!(dialog.state.palette_mode.get(), PaletteMode::Contents);
+
+            // Reset mode so subsequent tests start cleanly in Names mode.
+            switch_mode(&dialog.state, PaletteMode::Names);
+            hide(&dialog.state);
+            window.destroy();
+            let _ = server.join();
+        },
+    );
+}
+
 fn wait_until(condition: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !condition() {

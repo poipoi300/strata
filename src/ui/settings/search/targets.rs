@@ -153,6 +153,18 @@ pub(super) const TARGETS: &[Target] = &[
         aliases: "launch files quick preview",
     },
     Target {
+        id: "content-search",
+        page: "general",
+        title: "Content search",
+        aliases: "media-index semantic full text ocr pdf audio video contents socket",
+    },
+    Target {
+        id: "content-search-status",
+        page: "general",
+        title: "media-index status",
+        aliases: "content search daemon socket indexed files",
+    },
+    Target {
         id: "search-time-limit",
         page: "general",
         title: "Search time limit",

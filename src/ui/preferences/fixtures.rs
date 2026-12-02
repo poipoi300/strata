@@ -19,6 +19,8 @@ pub(in crate::ui) fn non_default_preferences() -> Preferences {
         hardware_accelerated_video_previews: Some(false),
         video_preview_backend: "vulkan".into(),
         search_open_files_directly: true,
+        content_search_enabled: false,
+        search_content_mode: true,
         search_exclusions: vec![".venv".into(), "/fixture/custom_excluded".into()],
         search_time_limit: 300,
         search_entry_limit: 1_000_000,
