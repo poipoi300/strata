@@ -44,6 +44,9 @@ const ANCHOR_WAIT: f64 = 0.25;
 pub(crate) struct Reveal {
     pub page: usize,
     pub at: [f32; 2],
+    /// A page jump: the page's top goes to the viewport's top (`at` is ignored), worked out once
+    /// the viewport is known, so a jump asked before the viewer mounts lands as one after.
+    pub top: bool,
 }
 
 /// Lifecycle of the host-supplied single-pass document text index for find.
@@ -177,6 +180,7 @@ impl PdfState {
         self.reveal = (self.viewport.is_some() && self.doc.pages() > 0).then_some(Reveal {
             page: 0,
             at: [0.5, 0.0],
+            top: false,
         });
         self.settle_at = None;
         self.idle = true;
@@ -558,7 +562,12 @@ impl PdfState {
         };
         self.anchor = None;
         let h = self.page_height(r.page);
-        tx.scroll_key_to(self.row_key(r.page), vp[3] / 2.0 - (GAP + r.at[1] * h));
+        let down = if r.top {
+            ((vp[3] / 2.0 - GAP) / h.max(1.0)).clamp(0.0, 0.5)
+        } else {
+            r.at[1]
+        };
+        tx.scroll_key_to(self.row_key(r.page), vp[3] / 2.0 - (GAP + down * h));
         if self.content_width() > vp[2] + 0.5 {
             let x = GAP
                 + (self.content_width() - 2.0 * GAP - self.page_width()) / 2.0
@@ -583,6 +592,7 @@ impl PdfState {
             self.reveal = Some(Reveal {
                 page,
                 at: [0.5, down.clamp(0.0, 1.0)],
+                top: false,
             });
         }
     }
@@ -596,11 +606,11 @@ impl PdfState {
         let target = page.min(pages - 1);
         self.current = target;
         self.page_nav.set_page_text(target + 1);
-        let down = self.viewport.map_or(0.0, |vp| {
-            let h = self.page_height(target).max(1.0);
-            ((vp[3] / 2.0 - GAP) / h).clamp(0.0, 0.5)
+        self.reveal = Some(Reveal {
+            page: target,
+            at: [0.5, 0.0],
+            top: true,
         });
-        self.show_page(target, down);
         self.place_reveal(tx);
         true
     }
@@ -914,6 +924,7 @@ impl PdfState {
         self.reveal = Some(Reveal {
             page: h.page,
             at: at.unwrap_or([0.5, 0.0]),
+            top: false,
         });
     }
 

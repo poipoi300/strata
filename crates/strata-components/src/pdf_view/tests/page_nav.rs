@@ -200,9 +200,25 @@ fn page_nav_visibility_buttons_input_jumps_hold_and_pill_isolation() {
             .any(|i| matches!(i, PdfIntent::ContextMenu(_)))
     );
 
-    let mut pre = PdfState::new("pdf");
-    pre.open(PdfDocument::new(10, [600.0, 800.0]));
+    // A jump asked before the viewer mounts lands where the same jump after it does.
+    let doc = || {
+        let mut pdf = PdfState::new("pdf");
+        pdf.open(PdfDocument::new(10, [600.0, 800.0]));
+        pdf
+    };
+    let mut pre = doc();
     assert!(pre.jump_to_page(6, &mut Tx::default()));
     let rt_pre = mount(pre);
+    let mut rt_post = mount(doc());
+    rt_post.update(|h, tx| {
+        h.pdf.jump_to_page(6, tx);
+    });
+    settle(&mut rt_post);
     assert!(rt_pre.state.pdf.visible().contains(&6) && rt_pre.state.pdf.current_page() == 6);
+    assert!(
+        (rt_pre.state.pdf.scroll_offset() - rt_post.state.pdf.scroll_offset()).abs() < 0.5,
+        "{} != {}",
+        rt_pre.state.pdf.scroll_offset(),
+        rt_post.state.pdf.scroll_offset()
+    );
 }
