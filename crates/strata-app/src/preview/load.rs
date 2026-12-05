@@ -338,6 +338,7 @@ fn start_request(
     archive_password: Option<SecretString>,
 ) {
     super::ensure_operations_watch(app);
+    super::jump::loading(app, &entry.location);
     app.preview.released_from = None;
     app.preview.header_source = Some((entry.clone(), None));
     app.preview.header = identity_for(&app.look, &entry, None);

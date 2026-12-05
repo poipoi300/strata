@@ -896,6 +896,23 @@ pub(super) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         .fold(changed, |changed, intent| apply(app, intent, tx) | changed)
 }
 
+/// The clip already shown plays from `at` (a content-search hit in it): a seek once its
+/// length is known, before that where it starts.
+pub(super) fn go_to(app: &mut App, at: Duration, tx: &mut Tx) {
+    let Viewer::Media(media) = &mut app.preview.viewer else {
+        return;
+    };
+    if media.state.seekable() {
+        media.state.seek_to(at);
+        for intent in media.state.drain_intents() {
+            apply(app, intent, tx);
+        }
+    } else if let Some(stream) = &mut media.stream {
+        stream.start_at(u64::try_from(at.as_micros()).unwrap_or(u64::MAX));
+    }
+    tx.wake_after(Duration::ZERO);
+}
+
 pub(super) fn command(app: &mut App, command: MediaCommand, tx: &mut Tx) -> bool {
     let Viewer::Media(media) = &mut app.preview.viewer else {
         return false;

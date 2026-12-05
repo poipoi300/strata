@@ -538,10 +538,10 @@ fn run_chosen_start(mut h: Offscreen) {
         let (path, _g) = fixture(&dir, name);
         let _d = DecGuard::set(start);
         let armed = Location::local(path.clone());
-        h.runtime().update(move |a, _| {
-            crate::preview::jump::arm(a, armed, Some(ContentPlace::Time(at)));
+        h.runtime().update(move |a, tx| {
+            crate::preview::jump::arm(a, armed, Some(ContentPlace::Time(at)), tx);
         });
-        open_at(&mut h, path, mime, false);
+        open_at(&mut h, path.clone(), mime, false);
         let tick = media::seek_tick(4_000_000, 10_000_000);
         assert!(
             h.run_until(PATIENCE, |_| ticks().contains(&tick)),
@@ -549,6 +549,15 @@ fn run_chosen_start(mut h: Offscreen) {
             ticks()
         );
         wait(&mut h, |m| m.s.position_us >= 3_900_000);
+        // Another hit in the clip already shown seeks it there (`open_at` shows it directly, so
+        // the preview is told which file it shows).
+        let later = Duration::from_secs(7);
+        h.runtime().update(move |a, tx| {
+            a.preview.current = Some(crate::preview::tests::file_entry(path.clone()));
+            let place = Some(ContentPlace::Time(later));
+            crate::preview::jump::arm(a, Location::local(path), place, tx);
+        });
+        wait(&mut h, |m| m.s.position_us >= 6_900_000);
         close(&mut h);
     }
 }

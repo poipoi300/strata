@@ -1330,7 +1330,6 @@ pub(crate) fn show_search_file(
     place: Option<ContentPlace>,
     tx: &mut Tx,
 ) {
-    jump::arm(app, Location::local(path.to_path_buf()), place);
     let native_name = path.file_name().unwrap_or_default().to_os_string();
     let entry = FileEntry {
         location: Location::local(path.to_path_buf()),
@@ -1351,6 +1350,7 @@ pub(crate) fn show_search_file(
         recent_uri: None,
     };
     session::show(app, entry, app.browser.active_depth(), tx);
+    jump::arm(app, Location::local(path.to_path_buf()), place, tx);
 }
 
 pub(crate) fn show_entry(app: &mut App, entry: FileEntry, depth: Option<usize>, tx: &mut Tx) {
