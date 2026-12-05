@@ -246,7 +246,8 @@ and [Include subfolders](preferences.md#filter-scope) still control the scope;
 a wildcard does not enable recursive search. Existing result limits still apply.
 Clear the input, or press Escape in the input or on a focused result, to restore
 the directory listing with focus on its cursor. **Ctrl+K** global fuzzy search is
-unchanged.
+unchanged. With content search on, **Tab** in the **Ctrl+K** field switches between
+names and [file contents](content-search.md).
 
 While the **Ctrl+F** input is focused, **/** enters the first displayed result if
 it is a folder, clears the query, and keeps the filter focused in that folder.
