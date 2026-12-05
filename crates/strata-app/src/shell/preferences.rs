@@ -216,6 +216,7 @@ pub(crate) fn follow_another_window(app: &mut App, tx: &mut Tx) -> bool {
     sync_view_and_grouping(app, &saved.browser_mode, tx);
     crate::sidebar::sync_preferences(app, tx);
     crate::filter::sync_preferences(app, tx);
+    crate::palette::sync_preferences(app, tx);
     true
 }
 

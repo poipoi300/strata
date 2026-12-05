@@ -6,12 +6,7 @@
 //! semantic matches, which replace them. Both run off the UI thread; an answer for any other
 //! query, or after the palette left Contents mode, is dropped.
 
-use std::{
-    cell::RefCell,
-    collections::{HashMap, hash_map::Entry},
-    rc::Rc,
-    time::Duration,
-};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
 
 use rune::Tx;
 use strata_components::search_palette::{Answer, Hint, IdleText, PaletteItem, PaletteMode};
@@ -46,8 +41,9 @@ pub(super) struct Contents {
     pause: Rc<RefCell<Option<glib::SourceId>>>,
     /// The query whose exact answer shows.
     exact: u64,
-    /// The query whose hybrid answer shows: its exact answer, if late, no longer replaces it.
-    hybrid: u64,
+    /// The query whose hybrid search ended, and its failure if it failed: its exact answer, if
+    /// late, then no longer replaces the hybrid one, or shows as the final partial results.
+    hybrid: (u64, Option<String>),
 }
 
 impl Contents {
@@ -160,7 +156,7 @@ fn delivered(
 ) -> bool {
     let palette = &app.palette;
     let current = palette.state.is_open() && palette.contents_open && palette.asked == generation;
-    let superseded = mode == ContentMode::Exact && palette.contents.hybrid == generation;
+    let superseded = mode == ContentMode::Exact && palette.contents.hybrid == (generation, None);
     if !current || superseded {
         return false;
     }
@@ -191,39 +187,53 @@ fn show(
     let mut shown = HashMap::new();
     let mut items = Vec::new();
     for hit in hits {
-        // Hits come best first: a weaker passage at a place already shown adds no row.
-        if let Entry::Vacant(slot) = shown.entry(id(&hit)) {
-            items.push(item(slot.key().clone(), &hit, preferences));
-            slot.insert(hit);
+        let place = id(&hit);
+        let mut row = place.clone();
+        // Passages at one place (a text file's, which have none) count up: `.2`, `.3`.
+        for n in 2.. {
+            if !shown.contains_key(&row) {
+                break;
+            }
+            row = format!("{place}.{n}");
         }
+        items.push(item(row.clone(), &hit, preferences));
+        shown.insert(row, hit);
     }
     let contents = &mut app.palette.contents;
     contents.hits = shown;
     let mut answer = Answer::new(generation, items);
     match mode {
-        ContentMode::Exact => contents.exact = generation,
+        ContentMode::Exact => {
+            contents.exact = generation;
+            if let (asked, Some(failure)) = &contents.hybrid
+                && *asked == generation
+            {
+                answer = answer.done().partial(failure.clone());
+            }
+        }
         ContentMode::Hybrid => {
-            contents.hybrid = generation;
+            contents.hybrid = (generation, None);
             answer = answer.done();
         }
     }
     app.palette.state.deliver(answer, tx).changed
 }
 
-/// The hybrid search failed: the exact hits stand as partial results, or the failure shows.
+/// The hybrid search failed: the exact hits stand as partial results, or the failure shows
+/// until they come.
 fn failed(app: &mut App, generation: u64, detail: &str, tx: &mut Tx) -> bool {
     let message = rust_i18n::t!("Content search failed: %{error}", error = detail).into_owned();
+    app.palette.contents.hybrid = (generation, Some(message.clone()));
     if app.palette.contents.exact != generation {
         return app.palette.state.fail(generation, message);
     }
-    app.palette.contents.hybrid = generation;
     let shown = app.palette.state.items().to_vec();
     let answer = Answer::new(generation, shown).done().partial(message);
     app.palette.state.deliver(answer, tx).changed
 }
 
-/// A hit's row id: its path and place, so each page or passage of a file is its own row. The
-/// place, after the last `#`, never holds one, so no two hits share an id.
+/// The id of a hit's row, before any count: its path and place. The place, after the last `#`,
+/// holds neither a `#` nor a `.`, so ids of different places never meet.
 fn id(hit: &ContentHit) -> String {
     let path = hit.path.to_string_lossy();
     match hit.place {

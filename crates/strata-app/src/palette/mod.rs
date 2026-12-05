@@ -347,6 +347,21 @@ fn switch(app: &mut App, tx: &mut Tx) {
         return;
     }
     let to_contents = !app.palette.contents_open;
+    shell::saved(app).change(|p| p.search_contents = to_contents);
+    search_in(app, to_contents, tx);
+}
+
+/// Another window changed the settings: Ctrl+K searching contents it may no longer search goes
+/// back to names, with the same text.
+pub(crate) fn sync_preferences(app: &mut App, tx: &mut Tx) {
+    let open = app.palette.state.is_open() && !jump::is_open(app);
+    if open && app.palette.contents_open && !switchable(app) {
+        search_in(app, false, tx);
+    }
+}
+
+/// The open Ctrl+K searches contents, or names, for the text it holds.
+fn search_in(app: &mut App, to_contents: bool, tx: &mut Tx) {
     if to_contents {
         app.palette.session.cancel();
         app.palette.found.clear();
@@ -355,7 +370,6 @@ fn switch(app: &mut App, tx: &mut Tx) {
         contents::stop(app);
     }
     app.palette.contents_open = to_contents;
-    shell::saved(app).change(|p| p.search_contents = to_contents);
     let polled = app.palette.state.switch_mode(global_mode(app));
     route(app, polled, tx);
 }

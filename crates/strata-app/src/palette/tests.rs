@@ -542,8 +542,8 @@ fn search_palette_thumbnails_preferences_scroll_cancellation_and_worn_race() {
 }
 
 /// A stand-in `media-index` on `socket`: status says idle, an exact search finds one PDF page,
-/// and a hybrid search adds another page of that PDF, a second passage of the first page and an
-/// audio passage.
+/// and a hybrid search adds another page of that PDF, another passage of the first page and an
+/// audio passage. For `slow`, the exact search answers late and the hybrid one fails.
 struct FakeIndex {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -564,27 +564,40 @@ impl FakeIndex {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;
                 };
-                stream.set_nonblocking(false).unwrap();
-                let mut line = String::new();
-                BufReader::new(stream.try_clone().unwrap())
-                    .read_line(&mut line)
-                    .unwrap();
-                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                let page = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.9,
+                let (pdf, audio) = (pdf.clone(), audio.clone());
+                std::thread::spawn(move || {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut line = String::new();
+                    BufReader::new(stream.try_clone().unwrap())
+                        .read_line(&mut line)
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let slow = request["query"] == "slow";
+                    if slow && request["mode"] == "hybrid" {
+                        let failure = serde_json::json!({"protocol_version": 1, "ok": false,
+                        "error": {"code": "backend_unavailable", "message": "no encoder"}});
+                        let _ = writeln!(stream, "{failure}");
+                        return;
+                    }
+                    if slow {
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                    }
+                    let page = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.9,
                     "page": 4, "snippet": "the <mark>quarterly</mark> figures"});
-                let later = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.8,
+                    let later = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.8,
                     "page": 9, "snippet": "<mark>quarterly</mark> outlook"});
-                let again = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.75,
+                    let again = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.75,
                     "page": 4, "snippet": "last <mark>quarterly</mark> report"});
-                let passage = serde_json::json!({"path": audio, "kind": "audio", "score": 0.7,
+                    let passage = serde_json::json!({"path": audio, "kind": "audio", "score": 0.7,
                     "time_range": [85.0, 115.0], "snippet": "about the <mark>quarterly</mark> call"});
-                let hits = match request["mode"].as_str() {
-                    Some("hybrid") => vec![page.clone(), later, again, passage],
-                    _ => vec![page],
-                };
-                let reply = serde_json::json!({"protocol_version": 1, "ok": true,
+                    let hits = match request["mode"].as_str() {
+                        Some("hybrid") => vec![page.clone(), later, again, passage],
+                        _ => vec![page],
+                    };
+                    let reply = serde_json::json!({"protocol_version": 1, "ok": true,
                     "indexing": {"state": "idle", "indexed_files": 2}, "hits": hits});
-                let _ = writeln!(stream, "{reply}");
+                    let _ = writeln!(stream, "{reply}");
+                });
             }
         });
         Self {
@@ -642,7 +655,7 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
 
             // 2. With it, Tab switches the typed query to contents and remembers the choice;
             // exact hits show first, then the hybrid answer replaces them: one row for each
-            // place in a file, each opening its own hit.
+            // passage, each opening its own hit.
             h.runtime()
                 .update(|a, _| shell::saved(a).change(|s| s.content_search = true));
             open_k(&mut h);
@@ -650,7 +663,7 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
             press(&mut h, Key::Tab, Mods::default());
             assert!(contents_open(&h) && shell::preferences(h.app()).search_contents);
             assert_eq!(focused(&mut h).as_deref(), Some("palette-field"));
-            settle(&mut h, Some(3));
+            settle(&mut h, Some(4));
             let items = h.app().palette.state.items().to_vec();
             let badges: Vec<_> = items.iter().map(|i| i.badge.clone()).collect();
             assert_eq!(
@@ -658,6 +671,7 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
                 [
                     Some(super::contents::badge(ContentPlace::Page(4))),
                     Some(super::contents::badge(ContentPlace::Page(9))),
+                    Some(super::contents::badge(ContentPlace::Page(4))),
                     Some("1:25".to_owned())
                 ]
             );
@@ -670,9 +684,12 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
                 [
                     Some(ContentPlace::Page(4)),
                     Some(ContentPlace::Page(9)),
+                    Some(ContentPlace::Page(4)),
                     Some(ContentPlace::Time(std::time::Duration::from_secs(85)))
                 ]
             );
+            assert_eq!(h.app().palette.contents.hits.len(), 4);
+            assert_eq!(items[2].detail, "last quarterly report");
             let first = &items[0];
             assert_eq!(first.label, "report.pdf");
             assert_eq!(&first.detail[first.detail_matched[0].clone()], "quarterly");
@@ -682,18 +699,54 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
             open_k(&mut h);
             assert!(contents_open(&h));
             type_q(&mut h, "quarterly");
-            settle(&mut h, Some(3));
+            settle(&mut h, Some(4));
             press(&mut h, Key::Enter, Mods::default());
             assert!(h.run_until(PATIENCE, |h| !h.app().palette.state.is_open()
                 && view::browser_holds(h).0 == ["report.pdf"]));
 
-            // 4. Tab back to names, which Ctrl+K then keeps.
+            // 4. A hybrid search failing before the exact one answers leaves the exact hits as
+            // the final, partial results.
+            open_k(&mut h);
+            type_q(&mut h, "slow");
+            assert!(h.run_until(PATIENCE, |h| {
+                let state = &h.app().palette.state;
+                !state.busy()
+                    && state.items().len() == 1
+                    && state
+                        .partial()
+                        .is_some_and(|why| why.contains("no encoder"))
+            }));
+            close_k(&mut h);
+
+            // 5. Content search turned off in another window sends Contents back to names,
+            // searching the same text.
+            open_k(&mut h);
+            type_q(&mut h, "report");
+            settle(&mut h, None);
+            h.runtime().update(|a, tx| {
+                shell::saved(a).change(|s| s.content_search = false);
+                super::sync_preferences(a, tx);
+            });
+            assert!(!contents_open(&h) && h.app().palette.state.is_open());
+            settle(&mut h, None);
+            let state = &h.app().palette.state;
+            let names = state.mode().map(|mode| mode.title.clone());
+            assert_ne!(names, Some(super::contents::mode().title));
+            assert!(!matches!(
+                state.phase(),
+                Some(strata_components::search_palette::Phase::Idle(_))
+            ));
+            close_k(&mut h);
+            h.runtime()
+                .update(|a, _| shell::saved(a).change(|s| s.content_search = true));
+
+            // 6. Tab back to names, which Ctrl+K then keeps.
             open_k(&mut h);
             press(&mut h, Key::Tab, Mods::default());
             assert!(!contents_open(&h) && !shell::preferences(h.app()).search_contents);
             close_k(&mut h);
 
-            // 5. With no daemon, Contents mode says so.
+            // 7. With no daemon, Contents mode says so.
             let absent = sockets.path().join("absent.sock");
             h.runtime()
                 .update(move |a, _| a.palette.contents.use_socket(absent));
