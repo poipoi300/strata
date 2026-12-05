@@ -10,7 +10,7 @@ use rune::{TextEdit, Tx};
 
 use super::data::{Answer, PaletteItem};
 use super::intent::{By, PaletteIntent, Via};
-use super::mode::PaletteMode;
+use super::mode::{Hint, PaletteMode};
 use super::model::{Follow, Model, Phase};
 use crate::contract::Point;
 use crate::scroll::{Bar, ScrollFeed};
@@ -159,6 +159,18 @@ impl PaletteState {
         let mut out = Polled::changed();
         out.push(PaletteIntent::Query(query));
         out
+    }
+
+    /// Gives the open mode `hints` in its footer, keeping its query, results and highlight.
+    /// Whether they changed.
+    pub fn set_hints(&mut self, hints: Vec<Hint>) -> bool {
+        match &mut self.mode {
+            Some(mode) if mode.hints != hints => {
+                mode.hints = hints;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn toggle(&mut self, mode: PaletteMode) -> Polled {

@@ -748,11 +748,21 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
                 mode.is_some_and(|mode| mode.hints.contains(&hint))
             };
             assert!(!hinted(&h));
+            let shown = |h: &Offscreen| {
+                let state = &h.app().palette.state;
+                (
+                    state.generation(),
+                    state.items().to_vec(),
+                    state.highlighted(),
+                )
+            };
+            let before = shown(&h);
             h.runtime().update(|a, tx| {
                 shell::saved(a).change(|s| s.content_search = true);
                 super::sync_preferences(a, tx);
             });
             assert!(hinted(&h) && !contents_open(&h));
+            assert!(shown(&h) == before, "the hint changes in place");
             close_k(&mut h);
 
             // 6. The daemon going away while it answers the exact search leaves those hits as the

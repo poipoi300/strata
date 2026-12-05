@@ -351,17 +351,17 @@ fn switch(app: &mut App, tx: &mut Tx) {
     search_in(app, to_contents, tx);
 }
 
-/// Another window changed the settings: an open Ctrl+K follows whether it may search contents,
-/// with the same text. Contents goes back to names when it may not, and the Tab hint shows
+/// Another window changed the settings: an open Ctrl+K follows whether it may search contents.
+/// Contents goes back to names, with the same text, when it may not, and the Tab hint shows
 /// only while Tab switches.
 pub(crate) fn sync_preferences(app: &mut App, tx: &mut Tx) {
     if !app.palette.state.is_open() || jump::is_open(app) {
         return;
     }
-    let contents = app.palette.contents_open && switchable(app);
-    let hints = app.palette.state.mode().map(|mode| &mode.hints);
-    if contents != app.palette.contents_open || hints != Some(&global_mode(app).hints) {
-        search_in(app, contents, tx);
+    if app.palette.contents_open && !switchable(app) {
+        search_in(app, false, tx);
+    } else {
+        let _ = app.palette.state.set_hints(global_mode(app).hints);
     }
 }
 

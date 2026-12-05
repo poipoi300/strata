@@ -514,6 +514,22 @@ fn switch_keys_ask_the_host_and_switching_modes_keeps_the_query() {
 }
 
 #[test]
+fn new_hints_keep_the_query_results_and_highlight() {
+    let (mut palette, g) = typed("fox");
+    let items = (0..3)
+        .map(|i| PaletteItem::new(i.to_string(), format!("fox {i}"), ""))
+        .collect();
+    let _ = palette.deliver(Answer::new(g, items).done(), &mut Tx::default());
+    palette.set_highlighted(Some(2));
+    let hints = vec![Hint::text("Tab  search contents")];
+    assert!(palette.set_hints(hints.clone()));
+    assert!(!palette.set_hints(hints.clone()));
+    assert_eq!(palette.mode().map(|mode| &mode.hints), Some(&hints));
+    assert_eq!((palette.generation(), palette.items().len()), (g, 3));
+    assert_eq!(palette.highlighted(), Some(2));
+}
+
+#[test]
 fn badged_rows_keep_their_accessible_name() {
     let (mut palette, g) = typed("fox");
     let hit = PaletteItem::new("/home/u/a.pdf", "a.pdf", "the quick fox")
