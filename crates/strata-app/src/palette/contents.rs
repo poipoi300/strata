@@ -165,11 +165,17 @@ fn delivered(
         Err(ContentError::Offline(_)) => {
             stop_pause(app);
             let message = tr("media-index is not running.\nStart it to search inside files.");
-            app.palette.state.fail(generation, message)
+            match mode {
+                ContentMode::Exact => app.palette.state.fail(generation, message),
+                ContentMode::Hybrid => failed(app, generation, message, tx),
+            }
         }
         // The hybrid search still answers.
         Err(ContentError::Failed(_)) if mode == ContentMode::Exact => false,
-        Err(ContentError::Failed(detail)) => failed(app, generation, &detail, tx),
+        Err(ContentError::Failed(detail)) => {
+            let message = rust_i18n::t!("Content search failed: %{error}", error = detail);
+            failed(app, generation, message.into_owned(), tx)
+        }
     };
     if changed {
         tx.wake_after(Duration::ZERO);
@@ -219,10 +225,9 @@ fn show(
     app.palette.state.deliver(answer, tx).changed
 }
 
-/// The hybrid search failed: the exact hits stand as partial results, or the failure shows
-/// until they come.
-fn failed(app: &mut App, generation: u64, detail: &str, tx: &mut Tx) -> bool {
-    let message = rust_i18n::t!("Content search failed: %{error}", error = detail).into_owned();
+/// The hybrid search failed with `message`: the exact hits stand as partial results, or the
+/// failure shows until they come.
+fn failed(app: &mut App, generation: u64, message: String, tx: &mut Tx) -> bool {
     app.palette.contents.hybrid = (generation, Some(message.clone()));
     if app.palette.contents.exact != generation {
         return app.palette.state.fail(generation, message);

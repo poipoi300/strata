@@ -543,7 +543,8 @@ fn search_palette_thumbnails_preferences_scroll_cancellation_and_worn_race() {
 
 /// A stand-in `media-index` on `socket`: status says idle, an exact search finds one PDF page,
 /// and a hybrid search adds another page of that PDF, another passage of the first page and an
-/// audio passage. For `slow`, the exact search answers late and the hybrid one fails.
+/// audio passage. For `slow`, the exact search answers late and the hybrid one fails; for
+/// `gone`, the daemon goes away (its socket with it) while it answers the exact search.
 struct FakeIndex {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -555,6 +556,7 @@ impl FakeIndex {
         use std::sync::atomic::Ordering;
 
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let socket = socket.to_path_buf();
         listener.set_nonblocking(true).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = stop.clone();
@@ -564,7 +566,7 @@ impl FakeIndex {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;
                 };
-                let (pdf, audio) = (pdf.clone(), audio.clone());
+                let (pdf, audio, socket) = (pdf.clone(), audio.clone(), socket.clone());
                 std::thread::spawn(move || {
                     stream.set_nonblocking(false).unwrap();
                     let mut line = String::new();
@@ -579,7 +581,10 @@ impl FakeIndex {
                         let _ = writeln!(stream, "{failure}");
                         return;
                     }
-                    if slow {
+                    if request["query"] == "gone" {
+                        std::fs::remove_file(&socket).unwrap();
+                    }
+                    if slow || request["query"] == "gone" {
                         std::thread::sleep(std::time::Duration::from_millis(700));
                     }
                     let page = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.9,
@@ -736,17 +741,42 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
                 state.phase(),
                 Some(strata_components::search_palette::Phase::Idle(_))
             ));
+            // The Tab hint shows only while Tab switches, turned on again in another window.
+            let hinted = |h: &Offscreen| {
+                let hint = super::contents::switch_hint(true);
+                let mode = h.app().palette.state.mode();
+                mode.is_some_and(|mode| mode.hints.contains(&hint))
+            };
+            assert!(!hinted(&h));
+            h.runtime().update(|a, tx| {
+                shell::saved(a).change(|s| s.content_search = true);
+                super::sync_preferences(a, tx);
+            });
+            assert!(hinted(&h) && !contents_open(&h));
             close_k(&mut h);
-            h.runtime()
-                .update(|a, _| shell::saved(a).change(|s| s.content_search = true));
 
-            // 6. Tab back to names, which Ctrl+K then keeps.
+            // 6. The daemon going away while it answers the exact search leaves those hits as the
+            // final, partial results.
+            open_k(&mut h);
+            assert!(contents_open(&h));
+            type_q(&mut h, "gone");
+            assert!(h.run_until(PATIENCE, |h| {
+                let state = &h.app().palette.state;
+                !state.busy()
+                    && state.items().len() == 1
+                    && state
+                        .partial()
+                        .is_some_and(|why| why.contains("not running"))
+            }));
+            close_k(&mut h);
+
+            // 7. Tab back to names, which Ctrl+K then keeps.
             open_k(&mut h);
             press(&mut h, Key::Tab, Mods::default());
             assert!(!contents_open(&h) && !shell::preferences(h.app()).search_contents);
             close_k(&mut h);
 
-            // 7. With no daemon, Contents mode says so.
+            // 8. With no daemon, Contents mode says so.
             let absent = sockets.path().join("absent.sock");
             h.runtime()
                 .update(move |a, _| a.palette.contents.use_socket(absent));
