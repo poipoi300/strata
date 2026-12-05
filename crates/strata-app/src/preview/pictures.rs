@@ -2,13 +2,19 @@
 
 use rune::Tx;
 use strata_core::{i18n::tr, model::FileEntry};
-use strata_fs::services::{Preview, PreviewContent};
+use strata_fs::services::{Preview, PreviewContent, content_search::ContentPlace};
 
 use super::{image::ImageViewer, media, model, pdf, route, viewer::Viewer};
 use crate::App;
 
-/// A preview that is a picture or a player: an image, a model, a route, media or a PDF page.
-pub(super) fn viewer(app: &mut App, loaded: Preview, tx: &mut Tx) -> Viewer {
+/// A preview that is a picture or a player: an image, a model, a route, media or a PDF page,
+/// a PDF opened at `place`'s page and media starting at its time.
+pub(super) fn viewer(
+    app: &mut App,
+    loaded: Preview,
+    place: Option<ContentPlace>,
+    tx: &mut Tx,
+) -> Viewer {
     let Preview {
         entry,
         content_type,
@@ -27,7 +33,11 @@ pub(super) fn viewer(app: &mut App, loaded: Preview, tx: &mut Tx) -> Viewer {
                 content_type,
                 media,
             };
-            media::ready(app, arrived, tx)
+            let start = match place {
+                Some(ContentPlace::Time(at)) => Some(at),
+                _ => None,
+            };
+            media::ready(app, arrived, start, tx)
         }
         PreviewContent::Pdf {
             png,
@@ -35,10 +45,11 @@ pub(super) fn viewer(app: &mut App, loaded: Preview, tx: &mut Tx) -> Viewer {
             pages,
             text_layer,
         } => {
-            let jump = super::jump::take_page(app, &entry.location);
             let mut viewer = pdf::viewer(entry, (&png, page, pages), text_layer);
-            if let (Viewer::Pdf(pdf), Some(target)) = (&mut viewer, jump) {
-                pdf.state.jump_to_page(target, tx);
+            if let (Viewer::Pdf(pdf), Some(ContentPlace::Page(target))) = (&mut viewer, place)
+                && let Some(index) = super::jump::page_index(target)
+            {
+                pdf.state.jump_to_page(index, tx);
             }
             viewer
         }

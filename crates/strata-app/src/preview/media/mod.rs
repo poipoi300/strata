@@ -175,8 +175,14 @@ fn open_stream(media: SandboxedMedia, inlet: Inlet, opening: &Opening, now: f64)
     stream
 }
 
-/// A sandboxed media preview arrived: the player for its kind, decoding from the start.
-pub(super) fn ready(app: &mut App, arrived: Arrived, tx: &mut Tx) -> Viewer {
+/// A sandboxed media preview arrived: the player for its kind, decoding from the start, or from
+/// `start` (a content-search hit's time).
+pub(super) fn ready(
+    app: &mut App,
+    arrived: Arrived,
+    start: Option<Duration>,
+    tx: &mut Tx,
+) -> Viewer {
     let Arrived {
         entry,
         content_type,
@@ -194,7 +200,7 @@ pub(super) fn ready(app: &mut App, arrived: Arrived, tx: &mut Tx) -> Viewer {
     };
     let now = tx.clock();
     let mut stream = open_stream(media, inlet, &opening, now);
-    if let Some(at) = super::jump::take_time(app, &entry.location) {
+    if let Some(at) = start {
         stream.start_at(u64::try_from(at.as_micros()).unwrap_or(u64::MAX));
     }
     let suspended = app.preview.drawer.is_suspended();
@@ -894,23 +900,6 @@ pub(super) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     intents
         .into_iter()
         .fold(changed, |changed, intent| apply(app, intent, tx) | changed)
-}
-
-/// The clip already shown plays from `at` (a content-search hit in it): a seek on its timeline
-/// once its length is known, else straight from the stream.
-pub(super) fn go_to(app: &mut App, at: Duration, tx: &mut Tx) {
-    let Viewer::Media(media) = &mut app.preview.viewer else {
-        return;
-    };
-    if media.state.seekable() {
-        media.state.seek_to(at);
-        for intent in media.state.drain_intents() {
-            apply(app, intent, tx);
-        }
-    } else if let Some(stream) = &mut media.stream {
-        stream.start_at(u64::try_from(at.as_micros()).unwrap_or(u64::MAX));
-    }
-    tx.wake_after(Duration::ZERO);
 }
 
 pub(super) fn command(app: &mut App, command: MediaCommand, tx: &mut Tx) -> bool {

@@ -1,92 +1,65 @@
 // SPDX-License-Identifier: MIT
 
 //! Where a file chosen from a content search opens: its PDF page or its media time.
+//!
+//! A hit always loads its file, and its place travels with that one load: the load takes it
+//! when it starts (or, deferred while the drawer is suspended, when it does start), and only
+//! that load's result opens at it. The place goes when its load ends, whatever it showed, when
+//! another file loads, or when the preview lets go of the file.
 
-use std::time::Duration;
-
-use rune::Tx;
 use strata_core::model::Location;
-use strata_fs::services::content_search::ContentPlace;
+use strata_fs::services::{PreviewRequestId, content_search::ContentPlace};
 
-use super::Viewer;
 use crate::App;
 
-/// Shows `location`'s preview at `place`: a PDF or clip already showing it moves there, and a
-/// preview still to load opens there. `None` shows it as usual.
-pub(crate) fn arm(app: &mut App, location: Location, place: Option<ContentPlace>, tx: &mut Tx) {
-    app.preview.jump = None;
-    let Some(place) = place else {
-        return;
-    };
-    let viewer = matches!(app.preview.viewer, Viewer::Pdf(_) | Viewer::Media(_));
-    let shown = viewer
-        && !app.preview.loader.is_active()
-        && app
-            .preview
-            .current
-            .as_ref()
-            .is_some_and(|current| current.location == location);
-    if shown {
-        move_to(app, place, tx);
-    } else {
-        app.preview.jump = Some((location, place));
+pub(super) struct Jump {
+    location: Location,
+    place: ContentPlace,
+    /// The load carrying the place, once it started.
+    request: Option<PreviewRequestId>,
+}
+
+/// The next load of `location` opens at `place`.
+pub(super) fn arm(app: &mut App, location: Location, place: ContentPlace) {
+    app.preview.jump = Some(Jump {
+        location,
+        place,
+        request: None,
+    });
+}
+
+/// Whether an armed place waits for a load to start.
+pub(super) fn waiting(app: &App) -> bool {
+    app.preview
+        .jump
+        .as_ref()
+        .is_some_and(|jump| jump.request.is_none())
+}
+
+/// A load of `location` starts as `request`, or is deferred (`None`): it carries the place
+/// armed for that file, which a load of any other file drops.
+pub(super) fn loading(app: &mut App, location: &Location, request: Option<PreviewRequestId>) {
+    match &mut app.preview.jump {
+        Some(jump) if jump.location == *location => jump.request = request,
+        _ => app.preview.jump = None,
     }
 }
 
-/// The shown viewer goes to `place`, when it has one.
-fn move_to(app: &mut App, place: ContentPlace, tx: &mut Tx) {
-    match place {
-        ContentPlace::Page(page) => {
-            if let (Viewer::Pdf(pdf), Some(index)) = (&mut app.preview.viewer, page_index(page)) {
-                pdf.state.jump_to_page(index, tx);
-            }
-        }
-        ContentPlace::Time(at) => super::media::go_to(app, at, tx),
-    }
+/// `request` ended: the place it carried, if any.
+pub(super) fn take(app: &mut App, request: PreviewRequestId) -> Option<ContentPlace> {
+    let carried = app.preview.jump.as_ref()?.request == Some(request);
+    carried
+        .then(|| app.preview.jump.take())
+        .flatten()
+        .map(|jump| jump.place)
 }
 
-/// The load a place was armed for ended, or the preview let go of its file: the place is
-/// dropped, whatever showed.
+/// The preview let go of its file: no load carries a place.
 pub(super) fn forget(app: &mut App) {
     app.preview.jump = None;
 }
 
-/// A preview of `location` starts loading: a place armed for another file is dropped.
-pub(super) fn loading(app: &mut App, location: &Location) {
-    if app
-        .preview
-        .jump
-        .as_ref()
-        .is_some_and(|(armed, _)| armed != location)
-    {
-        app.preview.jump = None;
-    }
-}
-
-/// The 0-based page `location`'s PDF preview opens at, once.
-pub(super) fn take_page(app: &mut App, location: &Location) -> Option<usize> {
-    match take(app, location)? {
-        ContentPlace::Page(page) => page_index(page),
-        ContentPlace::Time(_) => None,
-    }
-}
-
-/// Where `location`'s media preview starts playing, once.
-pub(super) fn take_time(app: &mut App, location: &Location) -> Option<Duration> {
-    match take(app, location)? {
-        ContentPlace::Time(at) => Some(at),
-        ContentPlace::Page(_) => None,
-    }
-}
-
-/// The armed place, which only the file it was armed for may use: any other preview that
-/// takes it disarms it.
-fn take(app: &mut App, location: &Location) -> Option<ContentPlace> {
-    let (armed, place) = app.preview.jump.take()?;
-    (armed == *location).then_some(place)
-}
-
 /// A 1-based page's 0-based index.
-fn page_index(page: u32) -> Option<usize> {
+pub(super) fn page_index(page: u32) -> Option<usize> {
     usize::try_from(page.saturating_sub(1)).ok()
 }

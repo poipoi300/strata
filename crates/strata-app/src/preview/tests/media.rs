@@ -518,7 +518,7 @@ fn run_suspend_seek_retry(mut h: Offscreen) {
             content_type: "video/mp4".into(),
             media: sandboxed_media(alpha, false),
         };
-        a.preview.viewer = super::super::media::ready(a, arr, tx);
+        a.preview.viewer = super::super::media::ready(a, arr, None, tx);
     });
     wm(&mut h, |s| s.has_frame() && !s.playing());
     set_drawer_suspended(&mut h, false);

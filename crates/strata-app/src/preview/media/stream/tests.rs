@@ -143,6 +143,15 @@ fn av15(_: SandboxedMedia, t: u32) -> Result<Session, String> {
     spawn(16, 16, true, 15_000_000, t, false)
 }
 fn open_at(h: &mut Offscreen, path: PathBuf, mime: &str, autoplay: bool) {
+    open_from(h, path, mime, autoplay, None);
+}
+fn open_from(
+    h: &mut Offscreen,
+    path: PathBuf,
+    mime: &str,
+    autoplay: bool,
+    start: Option<Duration>,
+) {
     let entry = crate::preview::tests::file_entry(path.clone());
     let media = SandboxedMedia {
         path,
@@ -162,6 +171,7 @@ fn open_at(h: &mut Offscreen, path: PathBuf, mime: &str, autoplay: bool) {
                 content_type,
                 media,
             },
+            start,
             tx,
         );
         tx.wake_after(Duration::ZERO);
@@ -529,9 +539,6 @@ fn content_search_hits_start_audio_and_video_at_their_time() {
     );
 }
 fn run_chosen_start(mut h: Offscreen) {
-    use strata_core::model::Location;
-    use strata_fs::services::content_search::ContentPlace;
-
     let dir = tempfile::tempdir().unwrap();
     let at = Duration::from_secs(4);
     let cases: [(Start, &str, &str); 3] = [
@@ -542,11 +549,7 @@ fn run_chosen_start(mut h: Offscreen) {
     for (start, name, mime) in cases {
         let (path, _g) = fixture(&dir, name);
         let _d = DecGuard::set(start);
-        let armed = Location::local(path.clone());
-        h.runtime().update(move |a, tx| {
-            crate::preview::jump::arm(a, armed, Some(ContentPlace::Time(at)), tx);
-        });
-        open_at(&mut h, path.clone(), mime, false);
+        open_from(&mut h, path, mime, false, Some(at));
         let tick = media::seek_tick(4_000_000, 10_000_000);
         assert!(
             h.run_until(PATIENCE, |_| ticks().contains(&tick)),
@@ -554,22 +557,6 @@ fn run_chosen_start(mut h: Offscreen) {
             ticks()
         );
         wait(&mut h, |m| m.s.position_us >= 3_900_000);
-        // Another hit in the clip already shown seeks it there (`open_at` shows it directly, so
-        // the preview is told which file it shows).
-        let later = Duration::from_secs(7);
-        h.runtime().update(move |a, tx| {
-            a.preview.current = Some(crate::preview::tests::file_entry(path.clone()));
-            let place = Some(ContentPlace::Time(later));
-            crate::preview::jump::arm(a, Location::local(path), place, tx);
-        });
-        // At once, not at the decoder's next restart.
-        assert_eq!(ls(&h).chosen, None, "{name}");
-        let tick = media::seek_tick(7_000_000, 10_000_000);
-        assert!(
-            h.run_until(PATIENCE, |_| ticks().contains(&tick)),
-            "{name}: {:?}",
-            ticks()
-        );
         close(&mut h);
     }
 }

@@ -309,16 +309,11 @@ impl Stream {
         }
     }
 
-    /// Plays from `position_us`, audio or video, instead of where it was left or the configured
-    /// start: at once when the decoder's header has come, else as it comes.
+    /// Opens at `position_us`, audio or video, instead of where it was left or the configured start.
     pub(super) fn start_at(&mut self, position_us: u64) {
+        self.chosen = Some(position_us);
         self.restore = None;
         self.start_percent = 0;
-        if self.header.is_some() {
-            self.restart_at(position_us);
-        } else {
-            self.chosen = Some(position_us);
-        }
     }
 
     /// Plays from the start again at the end, as a GIF does.

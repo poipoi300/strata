@@ -88,6 +88,7 @@ fn open_video(h: &mut Offscreen, entry: FileEntry) {
                 content_type: "video/mp4".into(),
                 media,
             },
+            None,
             tx,
         );
         tx.wake_after(Duration::ZERO);

@@ -98,7 +98,7 @@ pub(crate) struct Preview {
     /// A file opened externally, held from autoplaying until played by hand or replaced.
     handed_off: Option<Location>,
     /// Where a content-search hit's preview opens ([`jump`]).
-    jump: Option<(Location, ContentPlace)>,
+    jump: Option<jump::Jump>,
     dates: crate::list::dates::Dates,
 }
 
@@ -1349,8 +1349,19 @@ pub(crate) fn show_search_file(
         listable: MetadataValue::Unknown,
         recent_uri: None,
     };
-    session::show(app, entry, app.browser.active_depth(), tx);
-    jump::arm(app, Location::local(path.to_path_buf()), place, tx);
+    let Some(place) = place else {
+        jump::forget(app);
+        session::show(app, entry, app.browser.active_depth(), tx);
+        return;
+    };
+    jump::arm(app, entry.location.clone(), place);
+    session::show(app, entry.clone(), app.browser.active_depth(), tx);
+    // Already shown: it loads again, to open there in a new viewer that lays out afresh.
+    if jump::waiting(app) {
+        app.preview.viewer.stop();
+        app.preview.viewer = Viewer::Empty;
+        load::start(app, entry);
+    }
 }
 
 pub(crate) fn show_entry(app: &mut App, entry: FileEntry, depth: Option<usize>, tx: &mut Tx) {

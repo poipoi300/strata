@@ -28,7 +28,7 @@ use strata_fs::{
     services::{
         DocumentLayout, INCORRECT_ARCHIVE_PASSWORD, LoadHandle, MediaPreviewSize, ModelPalette,
         Preview, PreviewContent, PreviewEvent, PreviewProvider, PreviewRequest, PreviewRequestId,
-        SecretString, normalize_preview_text,
+        SecretString, content_search::ContentPlace, normalize_preview_text,
     },
 };
 use strata_kit::{
@@ -338,7 +338,6 @@ fn start_request(
     archive_password: Option<SecretString>,
 ) {
     super::ensure_operations_watch(app);
-    super::jump::loading(app, &entry.location);
     app.preview.released_from = None;
     app.preview.header_source = Some((entry.clone(), None));
     app.preview.header = identity_for(&app.look, &entry, None);
@@ -349,6 +348,7 @@ fn start_request(
     let model_palette = model::palette(&app.look);
     app.preview.loader.last_model_palette = Some(model_palette);
     if app.preview.drawer.is_suspended() {
+        super::jump::loading(app, &entry.location, None);
         app.preview.loader.defer_on_resume = true;
         app.preview.loader.focus_archive_on_ready = focus_archive;
         app.preview.viewer.stop();
@@ -359,6 +359,7 @@ fn start_request(
     let request_id = PreviewRequestId(app.preview.loader.next_request);
     app.preview.loader.next_request = app.preview.loader.next_request.saturating_add(1);
     app.preview.loader.current_request = Some(request_id);
+    super::jump::loading(app, &entry.location, Some(request_id));
     if focus_archive {
         app.preview.loader.focus_archive_request = Some(request_id);
     }
@@ -548,7 +549,7 @@ fn render_password_prompt(
     tx: &mut Tx,
 ) {
     let focus = app.preview.loader.take_focus_archive(expected);
-    super::jump::forget(app);
+    let _ = super::jump::take(app, expected);
     app.preview.outgoing_audio_art = None;
     app.preview.header_source = Some((entry.clone(), None));
     app.preview.header = identity_for(&app.look, entry, None);
@@ -621,7 +622,7 @@ fn render_failed(
         }
         app.preview.loader.focus_archive_on_ready = false;
     }
-    super::jump::forget(app);
+    let _ = super::jump::take(app, expected);
     if message == INCORRECT_ARCHIVE_PASSWORD {
         render_password_prompt(app, (expected, entry), Some(tr(message)), tx);
         return;
@@ -644,8 +645,8 @@ pub(super) fn render_ready(app: &mut App, loaded: Preview, tx: &mut Tx) {
     app.preview.viewer.stop();
     app.preview.header_source = Some((loaded.entry.clone(), Some(loaded.content_type.clone())));
     app.preview.header = identity_for(&app.look, &loaded.entry, Some(&loaded.content_type));
-    app.preview.viewer = build_ready_viewer(app, loaded, focus_archive, tx);
-    super::jump::forget(app);
+    let place = super::jump::take(app, loaded.request_id);
+    app.preview.viewer = build_ready_viewer(app, loaded, (focus_archive, place), tx);
     app.preview.outgoing_audio_art = None;
     if !matches!(app.preview.viewer, Viewer::Media(_)) {
         app.preview.media_checks.stop();
@@ -657,7 +658,12 @@ pub(super) fn render_ready(app: &mut App, loaded: Preview, tx: &mut Tx) {
     }
 }
 
-fn build_ready_viewer(app: &mut App, loaded: Preview, focus_archive: bool, tx: &mut Tx) -> Viewer {
+fn build_ready_viewer(
+    app: &mut App,
+    loaded: Preview,
+    (focus_archive, place): (bool, Option<ContentPlace>),
+    tx: &mut Tx,
+) -> Viewer {
     let wrap = shell::preferences(app).preview_text_wrap;
     let highlighter = app.preview.loader.highlighter(&app.look);
     let file_name = loaded.entry.native_name.to_string_lossy().into_owned();
@@ -705,7 +711,7 @@ fn build_ready_viewer(app: &mut App, loaded: Preview, focus_archive: bool, tx: &
             );
             Viewer::rendered_only(body)
         }
-        content => pictures::viewer(app, Preview { content, ..loaded }, tx),
+        content => pictures::viewer(app, Preview { content, ..loaded }, place, tx),
     }
 }
 
