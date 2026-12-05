@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 pub(crate) mod actions;
+pub mod content_search;
 mod dropped_content;
 #[cfg(test)]
 mod file_activity_tests;

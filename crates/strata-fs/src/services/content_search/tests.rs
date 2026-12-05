@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT
+
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixListener,
+    thread,
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+
+use super::{ContentError, ContentIndex, ContentMode, ContentPlace, Snippet, parse_snippet};
+
+/// A daemon on `socket` that answers `replies` in turn, returning each request it read.
+fn daemon(socket: &std::path::Path, replies: Vec<Value>) -> thread::JoinHandle<Vec<Value>> {
+    let listener = UnixListener::bind(socket).expect("bind the fake daemon");
+    thread::spawn(move || {
+        let mut heard = Vec::new();
+        for reply in replies {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("read the request");
+            heard.push(serde_json::from_str(&line).expect("a JSON request"));
+            writeln!(stream, "{reply}").expect("reply");
+        }
+        heard
+    })
+}
+
+#[test]
+fn a_missing_daemon_is_offline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let index = ContentIndex::at(dir.path().join("absent.sock"));
+    assert!(matches!(index.status(), Err(ContentError::Offline(_))));
+    assert!(matches!(
+        index.search("fox", ContentMode::Exact, 20),
+        Err(ContentError::Offline(_))
+    ));
+    assert_eq!(index.search("  ", ContentMode::Hybrid, 20), Ok(Vec::new()));
+}
+
+#[test]
+fn status_and_searches_speak_protocol_v1() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("media-index.sock");
+    let served = daemon(
+        &socket,
+        vec![
+            json!({"protocol_version": 1, "ok": true,
+                "indexing": {"state": "idle", "indexed_files": 42, "roots": ["/srv/vault"]}}),
+            json!({"protocol_version": 1, "ok": true, "mode": "fts", "hits": [
+                {"path": "/srv/vault/report.pdf", "kind": "pdf", "score": 0.9, "page": 4,
+                    "box": null, "time_range": null,
+                    "snippet": "\u{2026}the <mark>quarterly</mark>\n  figures"},
+                {"path": "/srv/vault/talk.mp3", "kind": "audio", "score": 0.5, "page": null,
+                    "time_range": [85.5, 115.5], "snippet": null},
+                {"path": "/srv/vault/cover.png", "kind": "image", "score": 0.4}
+            ]}),
+            json!({"protocol_version": 1, "ok": false,
+                "error": {"code": "invalid_request", "message": "bad mode"}}),
+        ],
+    );
+    let index = ContentIndex::at(&socket);
+
+    let status = index.status().expect("status");
+    assert_eq!(
+        (status.state.as_str(), status.indexed_files, status.roots),
+        ("idle", 42, vec!["/srv/vault".into()])
+    );
+
+    let hits = index
+        .search(" quarterly ", ContentMode::Exact, 500)
+        .expect("hits");
+    let places: Vec<_> = hits.iter().map(|hit| hit.place).collect();
+    assert_eq!(
+        places,
+        [
+            Some(ContentPlace::Page(4)),
+            Some(ContentPlace::Time(Duration::from_secs_f64(85.5))),
+            None,
+        ]
+    );
+    let snippet = hits[0].snippet.as_ref().expect("a snippet");
+    assert_eq!(snippet.text, "\u{2026}the quarterly figures");
+    assert_eq!(&snippet.text[snippet.marks[0].clone()], "quarterly");
+    assert_eq!(hits[2].kind, "image");
+
+    assert_eq!(
+        index.search("fox", ContentMode::Hybrid, 0),
+        Err(ContentError::Failed("invalid_request: bad mode".to_owned()))
+    );
+
+    let heard = served.join().expect("the daemon");
+    assert_eq!(heard[0], json!({"cmd": "status"}));
+    assert_eq!(
+        heard[1],
+        json!({"cmd": "search", "query": "quarterly", "mode": "fts", "limit": 200})
+    );
+    assert_eq!(
+        heard[2],
+        json!({"cmd": "search", "query": "fox", "mode": "hybrid", "limit": 1})
+    );
+}
+
+#[test]
+fn snippets_lose_their_tags_and_keep_marked_ranges() {
+    let cases: [(&str, &str, &[&str]); 6] = [
+        ("plain  text\n", "plain text", &[]),
+        (
+            "<mark>Invoices</mark> are due",
+            "Invoices are due",
+            &["Invoices"],
+        ),
+        (
+            "a <mark>b</mark> and <mark> c </mark>!",
+            "a b and c !",
+            &["b", "c"],
+        ),
+        (
+            "list<Drawable> <mark>blue</mark>_line",
+            "list<Drawable> blue_line",
+            &["blue"],
+        ),
+        ("<mark>unclosed tail", "unclosed tail", &["unclosed tail"]),
+        ("<mark></mark>empty", "empty", &[]),
+    ];
+    for (marked, text, words) in cases {
+        let Snippet { text: got, marks } = parse_snippet(marked);
+        assert_eq!(got, text, "{marked}");
+        let marked_words: Vec<&str> = marks.iter().map(|range| &got[range.clone()]).collect();
+        assert_eq!(marked_words, words, "{marked}");
+    }
+}

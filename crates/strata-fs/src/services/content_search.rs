@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: MIT
+
+//! The optional `media-index` content index, asked over its Unix socket.
+//!
+//! Strata never starts or manages `media-index`. Each request is one short-lived connection to
+//! `$XDG_RUNTIME_DIR/media-index.sock` carrying one line of JSON each way (protocol v1). When the
+//! socket is missing or refuses, callers get [`ContentError::Offline`] and nothing else changes.
+//! Every call blocks until the daemon answers or its timeout passes, so callers run it off the UI
+//! thread.
+
+use std::{
+    env,
+    io::{BufRead, BufReader, Read, Write},
+    ops::Range,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+mod tests;
+
+const SOCKET_NAME: &str = "media-index.sock";
+const STATUS_TIMEOUT: Duration = Duration::from_millis(800);
+const EXACT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// A hybrid search can load the encoder on its first query.
+const HYBRID_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024;
+/// The most hits one search asks for (`search`'s `limit`).
+pub const MAX_CONTENT_HITS: usize = 200;
+
+/// How a content search matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContentMode {
+    /// Exact words and file names only: no encoder, fast enough to run on every keystroke.
+    Exact,
+    /// Exact words fused with semantic similarity: slower, so asked after typing pauses.
+    Hybrid,
+}
+
+impl ContentMode {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Exact => "fts",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    fn timeout(self) -> Duration {
+        match self {
+            Self::Exact => EXACT_TIMEOUT,
+            Self::Hybrid => HYBRID_TIMEOUT,
+        }
+    }
+}
+
+/// Where in a file a hit lies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ContentPlace {
+    /// A 1-based PDF page.
+    Page(u32),
+    /// An offset into audio or video.
+    Time(Duration),
+}
+
+/// A passage of a hit, with the byte ranges of the words that matched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snippet {
+    pub text: String,
+    pub marks: Vec<Range<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContentHit {
+    pub path: PathBuf,
+    /// The daemon's file kind: `image`, `pdf`, `document`, `audio` or `video`.
+    pub kind: String,
+    /// Relevance in `0.0..=1.0`.
+    pub score: f32,
+    pub place: Option<ContentPlace>,
+    pub snippet: Option<Snippet>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentStatus {
+    /// `idle`, `running` or `paused`.
+    pub state: String,
+    pub indexed_files: u64,
+    pub roots: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentError {
+    /// Nothing answers on the socket: the daemon isn't running.
+    Offline(String),
+    /// The daemon answered, but with an error or a reply Strata can't read.
+    Failed(String),
+}
+
+impl std::fmt::Display for ContentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Offline(detail) | Self::Failed(detail) => f.write_str(detail),
+        }
+    }
+}
+
+/// The client for one daemon socket.
+#[derive(Clone, Debug)]
+pub struct ContentIndex {
+    socket: PathBuf,
+}
+
+impl Default for ContentIndex {
+    fn default() -> Self {
+        Self::at(default_socket())
+    }
+}
+
+impl ContentIndex {
+    /// The client for the daemon listening on `socket`.
+    pub fn at(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    pub fn status(&self) -> Result<ContentStatus, ContentError> {
+        let reply: StatusReply = self.ask(&Request::Status, STATUS_TIMEOUT)?;
+        Ok(ContentStatus {
+            state: reply.indexing.state,
+            indexed_files: reply.indexing.indexed_files,
+            roots: reply
+                .indexing
+                .roots
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+        })
+    }
+
+    /// The best `limit` hits for `query`, best first. An empty query has none.
+    pub fn search(
+        &self,
+        query: &str,
+        mode: ContentMode,
+        limit: usize,
+    ) -> Result<Vec<ContentHit>, ContentError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let request = Request::Search {
+            query,
+            mode: mode.wire(),
+            limit: limit.clamp(1, MAX_CONTENT_HITS),
+        };
+        let reply: SearchReply = self.ask(&request, mode.timeout())?;
+        Ok(reply.hits.into_iter().map(WireHit::into_hit).collect())
+    }
+
+    fn ask<T: for<'de> Deserialize<'de>>(
+        &self,
+        request: &Request<'_>,
+        timeout: Duration,
+    ) -> Result<T, ContentError> {
+        let offline = |error: std::io::Error| {
+            ContentError::Offline(format!("{}: {error}", self.socket.display()))
+        };
+        let mut stream = UnixStream::connect(&self.socket).map_err(offline)?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .and_then(|()| stream.set_write_timeout(Some(timeout)))
+            .map_err(offline)?;
+        let mut line = serde_json::to_vec(request)
+            .map_err(|error| ContentError::Failed(format!("request: {error}")))?;
+        line.push(b'\n');
+        stream.write_all(&line).map_err(offline)?;
+        let mut reply = String::new();
+        let read = BufReader::new(stream.take(MAX_REPLY_BYTES))
+            .read_line(&mut reply)
+            .map_err(offline)?;
+        if read == 0 {
+            return Err(ContentError::Offline(
+                "media-index closed the connection without replying".to_owned(),
+            ));
+        }
+        decode(&reply)
+    }
+}
+
+/// A reply line as `T`, or the daemon's error.
+fn decode<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T, ContentError> {
+    let envelope: Envelope = serde_json::from_str(line)
+        .map_err(|error| ContentError::Failed(format!("invalid reply: {error}")))?;
+    if !envelope.ok {
+        let detail = envelope.error.map_or_else(
+            || "request failed".to_owned(),
+            |error| format!("{}: {}", error.code, error.message),
+        );
+        return Err(ContentError::Failed(detail));
+    }
+    serde_json::from_str(line)
+        .map_err(|error| ContentError::Failed(format!("unexpected reply: {error}")))
+}
+
+/// Where the daemon listens: `$XDG_RUNTIME_DIR/media-index.sock`, or under `~/.cache/media-index`
+/// without a runtime directory (as `media-index` itself resolves it).
+pub fn default_socket() -> PathBuf {
+    if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(runtime).join(SOCKET_NAME);
+    }
+    let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    home.join(".cache").join("media-index").join(SOCKET_NAME)
+}
+
+/// A daemon snippet as plain text: whitespace runs collapse to one space, and each
+/// `<mark>…</mark>` becomes a byte range of the text instead of tags.
+pub fn parse_snippet(marked: &str) -> Snippet {
+    const OPEN: &str = "<mark>";
+    const CLOSE: &str = "</mark>";
+    let mut out = Snippet::default();
+    let mut space = false;
+    let mut mark_start: Option<Option<usize>> = None;
+    let mut rest = marked;
+    while !rest.is_empty() {
+        let tag = if mark_start.is_some() { CLOSE } else { OPEN };
+        let (segment, after) = match rest.find(tag) {
+            Some(at) => (&rest[..at], Some(&rest[at + tag.len()..])),
+            None => (rest, None),
+        };
+        for ch in segment.chars() {
+            if ch.is_whitespace() {
+                space = !out.text.is_empty();
+                continue;
+            }
+            if std::mem::take(&mut space) {
+                out.text.push(' ');
+            }
+            if let Some(start @ None) = &mut mark_start {
+                *start = Some(out.text.len());
+            }
+            out.text.push(ch);
+        }
+        let Some(after) = after else { break };
+        match mark_start.take() {
+            Some(Some(start)) => out.marks.push(start..out.text.len()),
+            Some(None) => {}
+            None => mark_start = Some(None),
+        }
+        rest = after;
+    }
+    if let Some(Some(start)) = mark_start {
+        out.marks.push(start..out.text.len());
+    }
+    out
+}
+
+#[derive(Serialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum Request<'a> {
+    Status,
+    Search {
+        query: &'a str,
+        mode: &'a str,
+        limit: usize,
+    },
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    ok: bool,
+    error: Option<WireError>,
+}
+
+#[derive(Deserialize)]
+struct WireError {
+    code: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct StatusReply {
+    indexing: WireIndexing,
+}
+
+#[derive(Deserialize)]
+struct WireIndexing {
+    state: String,
+    indexed_files: u64,
+    #[serde(default)]
+    roots: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SearchReply {
+    #[serde(default)]
+    hits: Vec<WireHit>,
+}
+
+#[derive(Deserialize)]
+struct WireHit {
+    path: String,
+    kind: String,
+    score: f32,
+    page: Option<u32>,
+    time_range: Option<Vec<f64>>,
+    snippet: Option<String>,
+}
+
+impl WireHit {
+    fn into_hit(self) -> ContentHit {
+        let page = self.page.filter(|&page| page > 0).map(ContentPlace::Page);
+        let time = self
+            .time_range
+            .and_then(|range| range.first().copied())
+            .filter(|start| start.is_finite() && *start >= 0.0)
+            .map(|start| ContentPlace::Time(Duration::from_secs_f64(start)));
+        let snippet = self
+            .snippet
+            .map(|marked| parse_snippet(&marked))
+            .filter(|snippet| !snippet.text.is_empty());
+        ContentHit {
+            path: PathBuf::from(self.path),
+            kind: self.kind,
+            score: self.score,
+            place: page.or(time),
+            snippet,
+        }
+    }
+}
