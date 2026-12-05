@@ -246,7 +246,8 @@ and [Include subfolders](preferences.md#filter-scope) still control the scope;
 a wildcard does not enable recursive search. Existing result limits still apply.
 Clear the input, or press Escape in the input or on a focused result, to restore
 the directory listing with focus on its cursor. **Ctrl+K** global fuzzy search is
-unchanged.
+unchanged. With content search on, **Tab** in the **Ctrl+K** field switches between
+names and [file contents](content-search.md).
 
 While the **Ctrl+F** input is focused, **/** enters the first displayed result if
 it is a folder, clears the query, and keeps the filter focused in that folder.
@@ -347,13 +348,34 @@ when released. In
 
 Every mode has a compact footer with **F1 · Shortcuts** on the left and clipboard status and the item count on the right. **Settings → General → Browsing → Show F1 Shortcuts button** controls the button's visibility (on by default). The preference is saved and updates all open windows immediately. Item counts and clipboard status remain visible when the button is hidden. F1 always opens the complete, mode-specific reference; closing it restores the button's configured visibility. F1, Escape, or a click outside it closes the reference, which blocks file operations and commands such as **F5**, **Ctrl+K** and **Ctrl+,** while open. Its search field still takes text-editing and input method keys, such as **Ctrl+Left** and **Ctrl+Space**. It stays open when the window loses focus. The reference is the only in-app keybinding list; it shows only the currently active map and live-updates when 10xer mode changes.
 
+## Copy path and pasted paths
+
+**Copy path** copies the literal local path, without shell quoting, so it can be
+pasted into a file dialog. Local folder paths end in `/`; file paths do not.
+For a selection, paths are separated by newlines. Remote locations are copied
+as URIs. If a local filename is not valid UTF-8, Strata copies a `file://` URI
+instead so the clipboard text still identifies the exact file. When pasting a
+path into a shell command, quote it for that shell yourself.
+
+Click the current folder name or press **Ctrl+L** to edit the location. Drag
+from the empty space beside the breadcrumbs to move the window without opening
+the editor.
+
+The location bar also accepts a path as a terminal writes it.
+Backslash escapes and `'…'`, `"…"` or `$'…'` quoting are read as a shell would,
+so `~/My\ Documents` and `'~/My Documents'` open the same folder, and a
+`file://` URI opens its local path. Text not written that way, such as a path
+with a backslash before a letter, an unquoted space, or an apostrophe inside a
+name, is read literally. A URI with another scheme only loses one pair of
+surrounding quotes, and a `file://` URI that names another host is rejected.
+
 ## 10xer mode
 
 **Settings → General → Browsing → 10xer mode** (off by default,
 toggle with **Ctrl+Shift+M**) hides window Search and
 pane Close/filter/refresh/sort chrome and installs Yazi-style keys.
 **Ctrl+Shift+M** is the only key that leaves the mode. While the mode is on, the footer shows
-**10X** at the right, immediately before the item count.
+**10X** at the far right, after the item count.
 Typed input uses the footer prompt, never the pane filter revealer or the
 global search dialog. See [10xer mode](10xer-mode.md) for the keymap.
 
@@ -471,6 +493,9 @@ Icons, in the browser or the file chooser, they list the back history instead.
 Right-clicking an item also makes it the keyboard cursor, without opening it.
 An already-selected item keeps the existing multi-selection; an unselected item
 becomes the only selected item. Escape returns keyboard focus to that clicked item.
+The menu targets the clicked item without switching or closing an open preview,
+so a playing video or audio file keeps its place. Choose **Quick preview** to
+show the clicked item instead.
 
 Once open: **Up/Down** move between enabled actions, wrapping past the first/last;
 **Home/End** jump to the first/last enabled action; separators and disabled actions

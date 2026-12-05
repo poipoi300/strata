@@ -8,9 +8,7 @@ use crate::{
 };
 
 use super::columns::Descent;
-use super::location_input::{
-    is_relative_path_input, join_relative, location_from_input, unsupported_shorthand_message,
-};
+use super::location_input::{location_from_input, unsupported_shorthand_message};
 use super::{Browser, BrowserEvent, LoadSelection, load_selection, select_on_load};
 
 impl Browser {
@@ -19,9 +17,6 @@ impl Browser {
         self.navigate_input_located(input, None).map(|_| ())
     }
 
-    /// Navigation for typed input, returning the location that was opened so a
-    /// caller can act once it loads (such as pinning it to a sidebar). A
-    /// relative path resolves against the native folder `base`.
     pub fn navigate_input_located(
         self: &Rc<Self>,
         input: &str,
@@ -42,10 +37,7 @@ impl Browser {
             self.navigate_validated(current.clone(), true);
             return Ok(current);
         }
-        let location = match base.filter(|_| is_relative_path_input(input)) {
-            Some(base) => Location::local(join_relative(base, input)),
-            None => location_from_input(input)?,
-        };
+        let location = location_from_input(input, base)?;
         if location.native_path().is_some() && !location.is_absolute_native() {
             return Err(LocationValidationError::NotAbsolute);
         }
@@ -87,8 +79,6 @@ impl Browser {
         }
     }
 
-    /// Navigates directly for native paths and validates URI locations first so mountable
-    /// locations can be mounted by the UI before loading them.
     fn finish_location_validation(
         self: &Rc<Self>,
         pending: &PendingNavigation,
@@ -160,12 +150,15 @@ impl Browser {
         self.navigate_for_selection(location, load_selection(select_first));
     }
 
-    /// Navigates to an ancestor of the current directory and selects the folder the
-    /// current directory sits in, or the first entry when it is not an ancestor.
     pub fn navigate_to_ancestor(self: &Rc<Self>, location: Location) {
-        let selection = self
-            .came_from_child(&location)
-            .map_or(LoadSelection::FirstEntry, LoadSelection::Prefer);
+        let selection =
+            self.came_from_child(&location)
+                .map_or(LoadSelection::FirstEntry, |location| {
+                    LoadSelection::Prefer {
+                        location,
+                        fallback_position: None,
+                    }
+                });
         self.navigate_for_selection(location, selection);
     }
 
@@ -182,8 +175,6 @@ impl Browser {
         None
     }
 
-    /// Targets override remembered positions; the first listed target takes the cursor.
-    /// Returns true only for an in-place selection that needs no subsequent load.
     pub fn reveal_locations(self: &Rc<Self>, directory: Location, targets: Vec<Location>) -> bool {
         if targets.is_empty() {
             self.navigate_location(directory, true);
@@ -325,7 +316,7 @@ impl Browser {
         let selection = match (self.deferred_reveal.take(), selection) {
             (
                 Some((directory, targets)),
-                LoadSelection::FirstEntry | LoadSelection::Nothing | LoadSelection::Prefer(_),
+                LoadSelection::FirstEntry | LoadSelection::Nothing | LoadSelection::Prefer { .. },
             ) if directory == location => LoadSelection::Target(targets),
             (_, selection) => selection,
         };
@@ -369,8 +360,6 @@ impl Browser {
     }
 }
 
-/// A navigation waiting for its location to validate; `reveal` lists the
-/// entries to select once it opens.
 struct PendingNavigation {
     generation: u64,
     location: Location,

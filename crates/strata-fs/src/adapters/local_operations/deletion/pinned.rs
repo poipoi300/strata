@@ -5,11 +5,14 @@ use std::{
     os::fd::{AsFd, OwnedFd},
 };
 
-use super::super::{
-    fs_ops::{Entry, EntryStat, fs},
-    leftovers,
-    mount_profile::identity_at,
-    native_fs::{self, Recorded, local_directory_children, os_error_detail, retry_local_open},
+use super::{
+    super::{
+        fs_ops::{Entry, EntryStat, fs},
+        leftovers,
+        mount_profile::identity_at,
+        native_fs::{self, Recorded, os_error_detail, os_error_text, retry_local_open},
+    },
+    error::LocalDeleteError,
 };
 use crate::model::hidden_names;
 
@@ -94,21 +97,22 @@ pub(in crate::adapters::local_operations) fn open_local_delete_target<Fd: AsFd>(
     name: &OsStr,
     expected: Option<Recorded>,
     leftovers_stay: bool,
-) -> Result<LocalDeleteStep, String> {
+) -> Result<LocalDeleteStep, LocalDeleteError> {
     let is_leftover = || leftovers_stay && leftovers::is_leftover(fs(), parent.as_fd(), name);
     let stat = match fs().stat(Entry::new(parent, name), false) {
         Ok(stat) => stat,
         Err(rustix::io::Errno::NOENT) if is_leftover() => return Ok(LocalDeleteStep::Leftover),
-        Err(error) => return Err(inspect_failed(name, error)),
+        Err(error) => return Err(inspect_failed(name, error).into()),
     };
     ensure_expected_local_identity(parent, name, &stat, expected)?;
     if stat.is_directory() {
-        return open_directory_target(parent, name, expected);
+        return Ok(open_directory_target(parent, name, expected)?);
     }
     if is_leftover() {
         return Ok(LocalDeleteStep::Leftover);
     }
-    unlink_local_file(parent, name)?;
+    fs().unlink(Entry::new(parent, name), rustix::fs::AtFlags::empty())
+        .map_err(|error| LocalDeleteError::refused(name, os_error_detail(error)))?;
     Ok(LocalDeleteStep::Removed)
 }
 
@@ -122,7 +126,9 @@ fn open_directory_target<Fd: AsFd>(
         .stat_fd(handle.as_fd())
         .map_err(|error| recheck_failed(name, error))?;
     ensure_expected_local_identity(parent, name, &opened, expected)?;
-    let children = local_directory_children(&handle)?;
+    let children = fs()
+        .names(Entry::new(&handle, OsStr::new(".")))
+        .map_err(os_error_text)?;
     Ok(LocalDeleteStep::Directory { handle, children })
 }
 
@@ -135,26 +141,16 @@ fn inspect_failed(name: &OsStr, error: rustix::io::Errno) -> String {
     .into_owned()
 }
 
-fn unlink_local_file<Fd: AsFd>(parent: &Fd, name: &OsStr) -> Result<(), String> {
-    fs().unlink(Entry::new(parent, name), rustix::fs::AtFlags::empty())
-        .map_err(|error| {
-            rust_i18n::t!(
-                "Could not delete “%{name}”: %{error}",
-                name = name.to_string_lossy(),
-                error = os_error_detail(error)
-            )
-            .into_owned()
-        })
-}
-
 /// Reject symlinks swapped in after the type check, including intermediate components.
+///
+/// The pin is `O_PATH`, which opens nothing on the server: an SMB server only marks a folder
+/// that this client still has open as pending deletion, and keeps listing it until the handle
+/// closes. Its children are read through a descriptor of their own, closed at once.
 fn open_pinned_directory<Fd: AsFd>(parent: &Fd, name: &OsStr) -> Result<OwnedFd, String> {
     retry_local_open(|| {
         fs().open_at(
             Entry::new(parent, name),
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
             Some(
                 rustix::fs::ResolveFlags::BENEATH

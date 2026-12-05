@@ -20,6 +20,8 @@ mod events;
 mod folder_counts;
 mod folder_sorts;
 mod leftovers;
+#[path = "live_changes/tests.rs"]
+mod live_changes;
 mod location_input;
 mod metadata;
 mod monitor;
@@ -32,6 +34,8 @@ mod recent;
 mod relocation;
 mod reveal;
 mod selection;
+#[path = "sort_settings/tests.rs"]
+mod sort_settings;
 #[path = "sorting/tests.rs"]
 mod staged_sort;
 mod staging;
@@ -49,7 +53,8 @@ use crate::{
 mod providers;
 mod scripted;
 mod sources;
-mod support;
+#[macro_use]
+pub(in crate::app::browser) mod support;
 
 use providers::*;
 use scripted::*;

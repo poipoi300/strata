@@ -34,9 +34,13 @@ Image processing is cancellable and limited to 32 MiB input, 16 megapixels, 16,3
 
 Cancel or conversion failure leaves the chooser open without returning the incompatible original. Clicking Open again on the same URL reuses the downloaded file. Changing the name or selected filter invalidates pending image processing or confirmation. After successful conversion, both the cached original and the returned PNG remain in their temporary folders until the one-day sweep; closing the chooser does not remove either file.
 
+**Ctrl+K** opens the main window’s global search palette over Home and mounted local drives. Enter on a file reveals it in the chooser; Enter on a folder navigates there. Neither submits the request. Escape returns to the chooser without changing the selection. **Ctrl+F** remains the default folder filter, and confined device choosers do not offer global search.
+
 Folder-only requests hide regular files in both directory listings and recursive results. File requests keep folders available for navigation. Changing a file-type filter refreshes the current results without clearing the search query; selection and acceptance follow the new filter.
 
 In Save dialogs, selecting a file copies its name into the name input without accepting the dialog. Names that are not valid UTF-8 display with replacement characters, but Save still targets the selected file's exact name while the name input shows it unchanged. The automatic initial selection does not change the suggested name or destination. Selecting a folder changes the destination without changing the name. In Recent, select a file to save in its containing folder, or navigate to a local folder first.
+
+A request opens in the folder the application passes (`current_file` or `current_folder`). Without a usable one, it opens in the last folder that application accepted, then the last folder any application accepted, then Downloads. The folder of an accepted file or save, or the chosen folder in a folder request, is remembered per application ID in `$XDG_STATE_HOME/strata/chooser-last-folders.toml`; cancelled requests and temporary download folders are not remembered.
 
 Resizing a Miller column or a List heading in the chooser saves that width as the chooser default, so the next request opens with it. Dragging or double-clicking a Miller column edge stops at the dialog's file area beside the sidebar, and a saved width wider than that area opens narrowed to it. Regular Strata windows also remember widths, using separate browser defaults.
 
@@ -56,8 +60,8 @@ initial default size over a manual resize.
 The exported Wayland handle does not expose parent geometry. Other compositors,
 X11 requests, missing or differently named app IDs, multiple matching windows,
 and unavailable IPC retain monitor-based sizing. This is a best-effort improvement,
-not guaranteed parent-relative sizing on every desktop. GTK's compositor bounds
-and the controls' minimum usable size continue to apply.
+not guaranteed parent-relative sizing on every desktop. Compositor bounds and the
+controls' minimum usable size continue to apply.
 
 ### Initial placement on Hyprland
 
@@ -206,13 +210,9 @@ On a desktop that does not manage the frontend as a systemd user unit, log out a
   Save dialogs start in the files: **r** edits the name, and **Enter** saves in
   the current folder.
 
-The X11 keyboard and context-menu regression tests require `xdotool` (or
-`STRATA_TEST_XDOTOOL`) and isolated XDG directories. Run each alone under a test display:
-
-```bash
-cargo test keyboard_only_controls_and_file_navigation_work_in_every_chooser_view -- --ignored
-cargo test chooser_context_menus_and_rename_work_in_every_view -- --ignored
-```
+Portal file chooser QA scenarios live under `tests/qa/scenarios/chooser_selection/`
+and `tests/qa/scenarios/chooser_image_conversion/` and run via `./scripts/qa.sh`
+on the session host (see [testing.md](testing.md)).
 
 ## Verification
 

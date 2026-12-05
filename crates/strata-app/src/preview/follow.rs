@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MIT
+
+use rune::Tx;
+use strata_core::model::FileEntry;
+use strata_fs::app::{Browser, BrowserEvent, EntrySplice};
+
+use super::{preview_target, session};
+use crate::{App, filter, slots::Heard};
+
+pub(super) fn hear(event: &BrowserEvent, browser: &Browser, heard: &mut Heard<'_, App>) {
+    match event {
+        BrowserEvent::PreviewRequested { entry, automatic } => {
+            hear_request(entry.clone(), *automatic, browser, heard);
+        }
+        BrowserEvent::FocusChanged {
+            depth,
+            position: Some(position),
+            ..
+        }
+        | BrowserEvent::SelectionSetChanged {
+            depth,
+            focused: position,
+            ..
+        } => {
+            let depth = *depth;
+            let entry = browser.entry_at(depth, *position);
+            heard.then(move |app: &mut App, tx: &mut Tx| follow_focus(app, depth, entry, tx));
+        }
+        BrowserEvent::SelectionSynced {
+            depth,
+            focused: Some(position),
+        } => {
+            let depth = *depth;
+            let entry = browser.entry_at(depth, *position);
+            heard
+                .then(move |app: &mut App, tx: &mut Tx| follow_synced_focus(app, depth, entry, tx));
+        }
+        BrowserEvent::FocusChanged {
+            depth,
+            position: None,
+            ..
+        } => {
+            let depth = *depth;
+            heard.then(move |app: &mut App, tx: &mut Tx| follow_focus(app, depth, None, tx));
+        }
+        BrowserEvent::SelectionSynced {
+            depth,
+            focused: None,
+        } => {
+            let depth = *depth;
+            heard.then(move |app: &mut App, tx: &mut Tx| follow_synced_focus(app, depth, None, tx));
+        }
+        BrowserEvent::LoadFinished { depth, .. } | BrowserEvent::LoadFailed { depth, .. } => {
+            let depth = *depth;
+            heard.then(move |app: &mut App, _: &mut Tx| {
+                session::click_opened(app, depth);
+                false
+            });
+        }
+        BrowserEvent::EntriesSpliced { depth, splices } => hear_splices(*depth, splices, heard),
+        _ => {}
+    }
+}
+
+fn hear_request(entry: FileEntry, automatic: bool, browser: &Browser, heard: &mut Heard<'_, App>) {
+    let active_depth = browser.active_depth();
+    heard.then(move |app: &mut App, tx: &mut Tx| {
+        if automatic && holds_automatic(app) {
+            return false;
+        }
+        session::show(app, entry, active_depth, tx);
+        true
+    });
+}
+
+fn holds_automatic(app: &App) -> bool {
+    app.preview.dismissed || crate::menus::targets_entry(app)
+}
+
+fn hear_splices(depth: usize, splices: &[EntrySplice], heard: &mut Heard<'_, App>) {
+    if !splices.iter().any(|s: &EntrySplice| s.removed > 0) {
+        return;
+    }
+    heard.then(move |app: &mut App, tx: &mut Tx| follow_removal(app, depth, tx));
+}
+
+fn follow_synced_focus(app: &mut App, depth: usize, entry: Option<FileEntry>, tx: &mut Tx) -> bool {
+    // Releasing a marquee updates cursor/anchor for Shift+arrow, but must not open a closed preview.
+    if session::ended_band(app, depth) && !app.preview.drawer.is_open() {
+        return false;
+    }
+    follow_focus(app, depth, entry, tx)
+}
+
+pub(super) fn follow_focus(
+    app: &mut App,
+    depth: usize,
+    entry: Option<FileEntry>,
+    tx: &mut Tx,
+) -> bool {
+    if !follows_selection(app) {
+        return false;
+    }
+    if let Some(target) = preview_target(entry.clone()) {
+        session::show_after_focus_change(app, target, Some(depth), tx);
+    } else {
+        session::lend_slot_to_child(app, depth, entry.as_ref());
+        session::clear_target(app, tx);
+    }
+    true
+}
+
+/// A plain click on the entry a context menu already selected changes no selection, so the preview
+/// follows it here.
+pub(crate) fn follow_reclick(app: &mut App, depth: usize, entry: Option<FileEntry>, tx: &mut Tx) {
+    let Some(entry) = entry else {
+        return;
+    };
+    let shown = app
+        .preview
+        .current
+        .as_ref()
+        .is_some_and(|current| current.location == entry.location);
+    if !shown {
+        follow_focus(app, depth, Some(entry), tx);
+    }
+}
+
+/// A plain press on blank listing space clears the selection but leaves the cursor on the
+/// previewed file, so it dismisses that preview here.
+pub(crate) fn dismiss_for_blank_press(app: &mut App, tx: &mut Tx) {
+    if app.preview.enabled && app.preview.current.is_some() {
+        session::close(app, tx);
+    }
+}
+
+fn follows_selection(app: &App) -> bool {
+    // The selection a context menu's secondary press made picks its target, not the preview's file.
+    app.preview.enabled && !session::in_band(app) && !crate::menus::targets_entry(app)
+}
+
+fn follow_removal(app: &mut App, depth: usize, tx: &mut Tx) -> bool {
+    if !app.preview.enabled || app.preview.current_depth != Some(depth) {
+        return false;
+    }
+    let Some(current) = app.preview.current.clone() else {
+        return false;
+    };
+    let still_present = (0..)
+        .map_while(|pos| app.browser.entry_at(depth, pos))
+        .any(|entry| entry.location == current.location);
+    if !still_present {
+        session::clear_target(app, tx);
+        return true;
+    }
+    false
+}
+
+/// Updates an already-open preview when the user moves the cursor or selection among filtered results.
+pub(crate) fn follow_filter_pick(app: &mut App) {
+    if !app.preview.enabled {
+        return;
+    }
+    let later = app.preview.loader.later.clone();
+    later.then(
+        |app: &mut App, tx: &mut Tx| match filter::targets::focused_or_selected(app) {
+            Some((depth, entry)) => follow_synced_focus(app, depth, Some(entry), tx),
+            None => false,
+        },
+    );
+}
+
+pub(crate) fn follow_active_column(app: &mut App, tx: &mut Tx) {
+    let Some(depth) = app.browser.active_depth() else {
+        return;
+    };
+    let entry = app.browser.cursor_entry(depth);
+    follow_focus(app, depth, entry, tx);
+}
+
+pub(crate) fn note_click_opening(app: &mut App, depth: usize, position: usize) {
+    app.preview.click_opening = app
+        .browser
+        .entry_at(depth, position)
+        .filter(FileEntry::is_directory)
+        .map(|entry| entry.location)
+        .filter(|folder| !app.browser.is_open_child(depth, folder))
+        .map(|folder| super::ClickOpening { depth, folder });
+}
+
+pub(crate) fn follow_filter_close(app: &mut App) {
+    if !app.preview.enabled {
+        return;
+    }
+    let later = app.preview.loader.later.clone();
+    later.then(|app: &mut App, tx: &mut Tx| {
+        let (depth, entry) = session::selected_entry(app);
+        follow_focus(app, depth.unwrap_or(0), entry, tx)
+    });
+}

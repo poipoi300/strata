@@ -161,7 +161,7 @@ Closing with **Esc** or **i** also returns the keys to the listing, so the
 Miller column regains its destination bar. **i** therefore toggles the preview
 from either side: open from the listing, closed from the preview. A focused
 media timeline takes the Media keys above. A focused preview button or slider
-(reached with **Tab** or the pointer) keeps GTK's own **Space** / **Enter** /
+(reached with **Tab** or the pointer) keeps its standard **Space** / **Enter** /
 arrow handling; **Shift+Tab** and **Esc** still return or close. The volume
 slider steps 0.1 with the arrows and 0.2 with **PgUp** / **PgDn**; **Home**
 mutes and **End** sets full volume. Browsing archive members never extracts them, opens a listing
@@ -293,7 +293,7 @@ cursor or **v** then motion → **y** / **x** → **h** / **l** / **g h** / **g 
 | **o** / **O** | Open / Open With |
 | **M** / **C** | Move / copy the selection (or the focused item) to a folder typed in the footer |
 | **R** | Restore the selection (or the focused item) from Trash, with confirmation |
-| **c c** / **c n** | Copy path / name |
+| **c c** / **c n** | Copy path / name. **c c** copies a plain, unescaped local path for pasting into file dialogs and other apps. |
 | **; 1**–**; 9** / **; 0** | Run the first 10 matching custom actions |
 | **; . 1**–**; . 9** / **; . 0** | Run the first 10 custom actions for the keyboard-focused folder |
 | **; t** | Open a terminal in the keyboard-focused folder |
@@ -331,11 +331,14 @@ single selected folder.
 
 **; c** opens the Compress dialog for the fill, or the cursor item when nothing
 is filled; items without a local path flash `Can’t compress these items`.
-**; e** extracts one archive into its own folder, as the context menu's
-**Extract here** does, and selects the result. **; E** opens `extract to ›` for
-that archive. Both take the one-item fill or the cursor item: a larger fill
-flashes `Extract one archive at a time`, and anything that is not a local
-archive flashes `Not an archive`. Empty folders flash `Nothing to compress` /
+**; e** extracts the fill, or the cursor item when nothing is filled, as the
+context menu's **Extract here** does: each archive beside itself, one after
+another, with the results selected (see [Several archives at
+once](archives.md#several-archives-at-once)). A fill holding anything that is
+not a local archive extracts nothing and flashes `Can’t extract these items`.
+**; E** opens `extract to ›` for one archive: a larger fill flashes
+`Extract one archive at a time`. One item that is not a local archive flashes
+`Not an archive` for either chord. Empty folders flash `Nothing to compress` /
 `Nothing to extract`.
 
 **M** (`move to ›`) and **C** (`copy to ›`) fix the fill, or the cursor item
@@ -490,9 +493,11 @@ Typing never navigates; it lists matching folders through the
 When nothing is listed, such as for a URI or a path no folder matches, or when
 the typed path names an existing file or folder, **Enter** submits the text through the same navigation as the location bar
 (**Ctrl+L**). `.` and `..` in a local path resolve as text, without checking the
-filesystem. A path naming a file opens its folder with the file selected, and
-URI input is submitted unchanged, except that a password typed in the URI moves
-into the mount operation instead of the location. A missing or unreachable
+filesystem. Quoted and shell-escaped paths and `file://` URIs are read as in the
+location bar; see [pasted paths](keyboard-navigation.md#copy-path-and-pasted-paths). A path naming a
+file opens its folder with the file selected, and URI input is submitted
+unchanged apart from one pair of surrounding quotes, except that a password typed
+in the URI moves into the mount operation instead of the location. A missing or unreachable
 destination shows the location bar's error and leaves the current folder open.
 Empty **Enter** just closes the prompt. **Esc** cancels without navigating;
 clicking a listing row ends the prompt and keeps the clicked selection. The
@@ -754,13 +759,14 @@ allow is refused when it is pressed, not only hidden:
 | **a**, **r** / **F2**, **d** / **D** / **Delete**, **,** sorts, **.**, **c c** / **c n** | As in a window, except **r** / **F2** in a Save request. |
 | **g** places, **g Space**, **z** / **Z** | Local folders and Recent only. Trash, Network, and remote pins flash `Only local folders can be opened here`; a typed remote location shows the unsupported-location error. |
 | **y**, **x**, **p** / **P**, **Y** / **X**, **M** / **C**, **R**, **g +** / **g -**, **Ctrl+C** / **Ctrl+X** / **Ctrl+V**, **O**, **;**, **i**, **Q** | `Not available in the file chooser`. The chooser does not copy, move, or restore files, change pins, open them with an application, run custom actions, peek folders, or open an extra Miller column, and only **Esc** or Cancel ends the request. |
-| **Ctrl+K**, **Ctrl+Shift+K**, **Ctrl+,**, **Ctrl+Z** | Unbound. |
+| **Ctrl+K** | Global search. Enter opens a result folder or reveals a file in the chooser without accepting. Unavailable in device-confined destination choosers. |
+| **Ctrl+Shift+K**, **Ctrl+,**, **Ctrl+Z** | Unbound. |
 
 The request takes the fill, or the cursor item when nothing is filled; the
 automatic first-row selection never counts. A Save request always saves in the
 current folder, and moving the cursor changes neither the name nor the
 destination. While the name or location field has focus, every key but **F1**,
-**Ctrl+Shift+M**, and **Esc** is typed, except that **Tab** and **Shift+Tab**
+**Ctrl+K**, **Ctrl+Shift+M**, and **Esc** is typed, except that **Tab** and **Shift+Tab**
 leave the name field; **Ctrl+A** selects the text. Every request starts with
 focus in the files. **Tab** goes from the files to the header, from the header
 to the name field, then through the request's options (file type, choices the

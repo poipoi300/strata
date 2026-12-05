@@ -36,12 +36,7 @@ impl StagingLoad {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DepartureEvidence {
     RemovalReport,
-    /// Reloading it failed, which also covers a removal report that a monitor burst or a
-    /// reload superseded. The read error stays unless the folder is confirmed gone.
     FailedLoad,
-    /// A deeper column reported its own removal. The open columns' monitors report every
-    /// rename between them, so unless that column was removed, an ancestor of this folder
-    /// was: a folder that remains is left as it is.
     DeeperRemovalReport,
 }
 
@@ -89,37 +84,82 @@ impl Browser {
         watched: &Location,
         change: DirectoryChange,
     ) {
+        if let Some(change) = self.accept_directory_change(depth, watched, change) {
+            self.apply_or_queue_change(depth, watched, change);
+        }
+    }
+
+    /// A monitor's changes can arrive in bursts, which are batched.
+    pub(super) fn handle_monitored_change(
+        self: &Rc<Self>,
+        depth: usize,
+        watched: &Location,
+        change: DirectoryChange,
+    ) {
+        if let Some(change) = self.accept_directory_change(depth, watched, change) {
+            self.spend_live_change_budget(depth);
+            self.apply_or_queue_change(depth, watched, change);
+        }
+    }
+
+    /// Returns a change to the entries of the column at `depth`; every other report is
+    /// handled here.
+    fn accept_directory_change(
+        self: &Rc<Self>,
+        depth: usize,
+        watched: &Location,
+        change: DirectoryChange,
+    ) -> Option<DirectoryChange> {
         if self.location_at(depth).as_ref() != Some(watched) {
-            return;
+            return None;
         }
         if removed_location(&change) == Some(watched) {
-            if self.parent_column_watches(depth, watched) {
-                self.check_watching_columns_remain(depth);
-            } else {
-                self.handle_root_departure(depth, watched, change);
-            }
-            return;
+            self.handle_own_departure(depth, watched, change);
+            return None;
         }
+        let rescan = matches!(&change, DirectoryChange::Rescan);
         // A rescan reloads the column, which refreshes the indexes itself.
-        if !matches!(&change, DirectoryChange::Rescan) {
+        if !rescan {
             Self::refresh_search_indexes_for(watched, Some(&change));
         }
+        if self.file_operation_defers_changes() {
+            self.defer_directory_change(depth, watched.clone(), change);
+            return None;
+        }
+        if rescan {
+            // The batch path would hold a queued rescan until an operation ends.
+            self.publish_queued_live_changes();
+            self.refresh_column(depth);
+            return None;
+        }
+        Some(change)
+    }
+
+    fn handle_own_departure(
+        self: &Rc<Self>,
+        depth: usize,
+        watched: &Location,
+        change: DirectoryChange,
+    ) {
+        if self.parent_column_watches(depth, watched) {
+            self.check_watching_columns_remain(depth);
+        } else {
+            self.handle_root_departure(depth, watched, change);
+        }
+    }
+
+    fn apply_or_queue_change(
+        self: &Rc<Self>,
+        depth: usize,
+        watched: &Location,
+        change: DirectoryChange,
+    ) {
         let removed = (!watched.is_recent_root())
             .then(|| removed_location(&change).cloned())
             .flatten();
-        if self.file_operation_defers_changes() {
-            self.deferred_file_operation_changes
-                .borrow_mut()
-                .entry(depth)
-                .or_default()
-                .push((watched.clone(), change));
-            return;
-        }
-        if matches!(&change, DirectoryChange::Rescan) {
-            self.refresh_column(depth);
-            return;
-        }
-        if let Some(change) = self.queue_loading_change(depth, watched, change) {
+        if self.queues_live_change() {
+            self.defer_directory_change(depth, watched.clone(), change);
+        } else if let Some(change) = self.queue_loading_change(depth, watched, change) {
             self.apply_live_directory_change(depth, watched, change);
         }
         if let Some(removed) = removed {
@@ -127,24 +167,20 @@ impl Browser {
         }
     }
 
-    fn file_operation_defers_changes(&self) -> bool {
+    pub(super) fn file_operation_defers_changes(&self) -> bool {
         self.deletion_operation.get()
             || self.restoration_operation.get()
             || self.transfer_operation.get().is_some()
     }
 
-    /// Deeper columns are entries of the parent column, whose monitor reports their
-    /// removal or rename.
     fn parent_column_watches(&self, depth: usize, watched: &Location) -> bool {
         depth.checked_sub(1).is_some_and(|parent| {
             self.column_has_monitor(parent) && self.location_at(parent) == watched.parent()
         })
     }
 
-    /// Checks that the first column of the chain that ends at `depth`, each column watched
-    /// by its parent column, is still where it was: no open monitor reports a rename above it.
     fn check_watching_columns_remain(self: &Rc<Self>, depth: usize) {
-        if self.departure_check_pending() || self.file_operation_defers_changes() {
+        if self.file_operation_defers_changes() {
             return;
         }
         let first = (1..=depth)
@@ -155,13 +191,43 @@ impl Browser {
             })
             .last()
             .map_or(depth, |watched| watched - 1);
+        if self.departure_check_pending_at(first) {
+            return;
+        }
         if let Some(location) = self.location_at(first) {
             self.check_departed_directory(first, location, DepartureEvidence::DeeperRemovalReport);
         }
     }
 
-    /// Reacts to the open folder at `depth` reporting its own removal, which is all its
-    /// monitor says about a deletion, a rename or a move.
+    /// After `depth` finishes loading, verify an open child column absent from its listing.
+    /// A monitor rescan or manual refresh drops per-entry removal reports, so a removed child
+    /// would otherwise stay open beside the refreshed parent.
+    pub(super) fn check_unlisted_open_child(self: &Rc<Self>, depth: usize) {
+        if self.file_operation_defers_changes() {
+            return;
+        }
+        let child = {
+            let state = self.state.borrow();
+            let Some(parent) = state.location_at(depth) else {
+                return;
+            };
+            let Some(child) = state
+                .location_at(depth + 1)
+                .filter(|child| child.parent().as_ref() == Some(&parent))
+            else {
+                return;
+            };
+            if state.location_position(depth, &child).is_some() {
+                return;
+            }
+            child
+        };
+        if self.departure_check_pending_at(depth + 1) {
+            return;
+        }
+        self.check_departed_directory(depth + 1, child, DepartureEvidence::DeeperRemovalReport);
+    }
+
     pub(super) fn handle_root_departure(
         self: &Rc<Self>,
         depth: usize,
@@ -199,9 +265,6 @@ impl Browser {
         }
     }
 
-    /// A folder that exists again reloads in place, which also renews its monitor. A
-    /// folder renamed within its parent is followed; otherwise the nearest existing
-    /// ancestor is restored. Neither adds a history entry.
     pub(super) fn check_departed_directory(
         self: &Rc<Self>,
         depth: usize,
@@ -235,13 +298,16 @@ impl Browser {
             }
         });
         let probe = self.source.validate_location_async(departed, emit);
-        self.keep_departure_probe(generation, &answered, probe);
+        self.keep_departure_probe(depth, generation, &answered, probe);
     }
 
-    pub(super) fn departure_check_pending(&self) -> bool {
-        self.departure_probe.borrow().as_ref().is_some_and(|probe| {
-            !probe.answered.get() && probe.generation == self.navigation_generation()
-        })
+    pub(super) fn departure_check_pending_at(&self, depth: usize) -> bool {
+        self.departure_probes
+            .borrow()
+            .get(&depth)
+            .is_some_and(|probe| {
+                !probe.answered.get() && probe.generation == self.navigation_generation()
+            })
     }
 
     fn departure_check_is_current(
@@ -255,13 +321,26 @@ impl Browser {
     }
 
     /// A step that already answered may have started the next one, which must stay.
-    fn keep_departure_probe(&self, generation: u64, answered: &Rc<Cell<bool>>, probe: LoadHandle) {
+    fn keep_departure_probe(
+        &self,
+        depth: usize,
+        generation: u64,
+        answered: &Rc<Cell<bool>>,
+        probe: LoadHandle,
+    ) {
         if !answered.get() && self.navigation_generation() == generation {
-            self.departure_probe.replace(Some(DepartureProbe {
-                generation,
-                answered: answered.clone(),
-                _probe: probe,
-            }));
+            let mut probes = self.departure_probes.borrow_mut();
+            probes.retain(|_, existing| {
+                !existing.answered.get() && existing.generation == generation
+            });
+            probes.insert(
+                depth,
+                DepartureProbe {
+                    generation,
+                    answered: answered.clone(),
+                    _probe: probe,
+                },
+            );
         }
     }
 
@@ -312,7 +391,7 @@ impl Browser {
             }
         });
         let probe = self.source.find_by_identity(departed, identity, emit);
-        self.keep_departure_probe(generation, &answered, probe);
+        self.keep_departure_probe(depth, generation, &answered, probe);
     }
 
     fn leave_departed_directory(
@@ -376,11 +455,9 @@ impl Browser {
             }
         });
         let probe = self.source.validate_location_async(ancestor, emit);
-        self.keep_departure_probe(generation, &answered, probe);
+        self.keep_departure_probe(0, generation, &answered, probe);
     }
 
-    /// Keeps pane filters, and any search sharing their index, in step with the listing
-    /// of `watched`. A move also rebases indexes rooted at or below the moved entry.
     pub(super) fn refresh_search_indexes_for(watched: &Location, change: Option<&DirectoryChange>) {
         if watched.is_recent_root() {
             return;
@@ -416,7 +493,7 @@ impl Browser {
         }
     }
 
-    fn queue_loading_change(
+    pub(super) fn queue_loading_change(
         &self,
         depth: usize,
         watched: &Location,

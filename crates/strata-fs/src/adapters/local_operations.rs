@@ -296,8 +296,6 @@ where
     .await
 }
 
-/// GLib calls a backend's rename without checking it has one, and GDummyFile, which serves
-/// `smb://` without a running GVfs, has none.
 async fn set_display_name(
     file: &gio::File,
     name: &str,
@@ -358,14 +356,10 @@ fn was_cancelled(error: &glib::Error) -> bool {
     error.matches(gio::IOErrorEnum::Cancelled)
 }
 
-/// A cancelled copy between local folders removes what it wrote, or fails; GIO's copies to or
-/// from other locations are not checked.
 fn undone_when_cancelled(source: &gio::File, target: &gio::File) -> bool {
     source.is_native() && target.is_native()
 }
 
-/// GLib checks the cancel only before it moves a local item to Trash, while a permanent delete
-/// can remove a file, or part of a folder, before it sees the cancel.
 fn deletion_undone_when_cancelled(location: &Location, permanent: bool) -> bool {
     location.native_path().is_some() && !permanent
 }
@@ -424,6 +418,8 @@ enum FailedAction {
     Restore,
 }
 
+const ITEM_ERROR_DETAIL_LIMIT: usize = 8;
+
 /// `OperationEvent` carries display text, so the summary is localized here.
 fn operation_error_summary(errors: &[String], action: FailedAction) -> String {
     let items = crate::i18n::count("items", errors.len());
@@ -442,13 +438,16 @@ fn operation_error_summary(errors: &[String], action: FailedAction) -> String {
         ),
     }
     .into_owned();
-    for error in errors.iter().take(8) {
+    for error in errors.iter().take(ITEM_ERROR_DETAIL_LIMIT) {
         summary.push_str("\n\n• ");
         summary.push_str(error);
     }
-    if errors.len() > 8 {
+    if errors.len() > ITEM_ERROR_DETAIL_LIMIT {
         summary.push_str("\n\n");
-        summary.push_str(&crate::i18n::count("more_items", errors.len() - 8));
+        summary.push_str(&crate::i18n::count(
+            "more_items",
+            errors.len() - ITEM_ERROR_DETAIL_LIMIT,
+        ));
     }
     summary
 }
@@ -464,8 +463,6 @@ fn deletion_error_summary(errors: &[String], permanent: bool) -> String {
     )
 }
 
-/// The retry dialog offers the permanent delete, so an unsupported Trash
-/// needs no instruction here.
 fn deletion_error_message(name: &str, error: &TrashError) -> String {
     match error.failure {
         TrashFailure::Unsupported(_) => {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod error;
 mod gio_delete;
 mod parallel;
 mod pinned;
@@ -7,6 +8,8 @@ mod queue;
 mod run;
 mod workers;
 
+#[cfg(test)]
+pub(super) use gio_delete::permanently_delete_counted;
 pub(super) use gio_delete::{permanently_delete, permanently_delete_keeping};
 pub(super) use parallel::{
     local_file_identity, parallel_delete_local, parallel_delete_local_blocking_with_workers,
@@ -27,7 +30,7 @@ pub(super) use queue::PinnedEntry;
 pub(super) use queue::{LocalDeleteJob, LocalDeleteQueue, process_local_delete_job};
 pub(super) use run::{DeletionTarget, run_deletion};
 #[cfg(test)]
-pub(super) use run::{RemovedReporter, run_deletion_in};
+pub(super) use run::{RemovedReporter, delete_trash_item, resolve_trash_delete, run_deletion_in};
 pub(super) use workers::{
     bounded_local_worker_count, local_delete_worker_count, local_device_is_rotational,
     local_parent_worker_count,

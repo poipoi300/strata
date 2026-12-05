@@ -50,7 +50,7 @@ only "Invalid argument" for it.
   finds it inside a folder: the folder stays, and the error names the program where it can. See
   [Files that are still open](#files-that-are-still-open).
 - **Keep file calls off the interface thread.** Apart from the exceptions listed under
-  [Unresponsive mounts](#unresponsive-mounts), code on the GTK main thread makes no filesystem
+  [Unresponsive mounts](#unresponsive-mounts), code on the UI thread makes no filesystem
   call, synchronous GIO file call, mount-table or udev read, and waits for no process that makes
   one. It asks a worker and applies the answer only while it is still current. Folder loads,
   probes and monitors on a mount that stops answering are bounded, so such a mount makes an action
@@ -78,7 +78,7 @@ that applies:
 | 2 | files, symlinks, special files | `linkat`, then remove the old name once the new one reports the item's identity | creating a link fails if the name exists, on the server for NFS and SMB |
 | 3 | folders, except on a [FUSE daemon over remote storage](#fuse-daemons-over-remote-storage) | create an empty placeholder folder with `mkdirat`, then rename over it | a rename can only replace an empty folder; a filled or swapped placeholder fails with `ENOTEMPTY` or `ENOTDIR` |
 | 4 | symlinks | create a symlink with the same target, then remove the old one | creating a symlink fails if the name exists |
-| 5 | files, symlinks and special files that steps 2 and 4 cannot place, and folders that step 3 cannot place on mounts without usable hard links, once a probe has settled that `RENAME_NOREPLACE` is missing; folders whose name ntfs-3g would cut; folders on a FUSE daemon over remote storage | the [reserved-name step](#the-reserved-name-step-and-its-risk) | a file is renamed only over Strata's own empty placeholder, checked just before, and a folder only to a name just found free; see the step's narrow window |
+| 5 | files, symlinks and special files that steps 2 and 4 cannot place, and folders that step 3 cannot place on mounts without usable hard links, once a probe has settled that `RENAME_NOREPLACE` is missing; folders whose name ntfs-3g would cut; folders on a FUSE daemon over remote storage | the [reserved-name step](#the-reserved-name-step-and-its-risk) | a file is renamed only over Strata's own empty placeholder, checked just before; a folder, and a file on a FUSE daemon over remote storage, only to a name just found free; see the step's narrow window |
 | 6 | — | copy, then delete | only for a cross-device move (`EXDEV`), a move or restore from Trash that no step above can place, or a staged copy whose stage no step can place, which is copied again from the stage |
 
 `EEXIST` and `ENOTEMPTY` always mean the destination is taken. `EINVAL` from step 1 has three
@@ -137,8 +137,9 @@ Residual limits:
 - On SMB2/3, gvfsd-fuse and FUSE daemons that ignore rename flags, the no-replace check is made
   by the client kernel, so it protects against local processes but not against another client
   creating the same name at the same moment.
-- On rclone, s3fs and other FUSE daemons whose exclusive create is not enforced by the server, the
-  reserved-name step's placeholder protects only against local processes.
+- On rclone, s3fs and other [FUSE daemons over remote storage](#fuse-daemons-over-remote-storage),
+  the reserved-name step places a file without a placeholder, so an item created at the name
+  between its check and its rename is replaced.
 - On a case-insensitive SMB share without POSIX extensions, the Linux cifs client turns server
   inode numbers off for the whole mount once a folder is looked up under a second spelling, as the
   check before a case-only folder rename does ("Autodisabling the use of server inode numbers" in
@@ -172,6 +173,12 @@ missing. The daemon then gets a single rename to a free name, which rclone passe
 request where its storage can move a folder. A new folder is not staged there at all; see
 [Publishing a copy](#publishing-a-copy).
 
+Such a daemon may also send a new file to its storage only some time after it is closed. rclone
+with a VFS cache queues the empty placeholder of step 5 for upload, and that upload reaches the
+name once the item has been renamed over it (5 s later by default), replacing the item with an
+empty file. So on the same mounts a file takes step 5 without a placeholder, as a folder does: it
+is renamed once the name is found free.
+
 ### The reserved-name step and its risk
 
 Some mounts offer neither `RENAME_NOREPLACE` nor hard links that keep the item's identity: sshfs
@@ -199,15 +206,16 @@ does not run.
 
 For a file, Strata creates an empty placeholder at the destination with `O_CREAT | O_EXCL`, checks
 that the name still holds that placeholder (same inode, a regular file, still empty), then renames
-the item over it. For a folder, it checks that the name is free, then renames. If the rename
-fails with an errno that shows it did not happen, the placeholder is removed only while the name
-still holds it unchanged. After one that may hide a lost reply (`EIO`, `ETIMEDOUT`, `ENOENT` and
-the like), nothing is removed: the item counts as placed only if its old name is gone and the new
-one reports its identity, and otherwise the result is reported as unconfirmed. sshfs keeps a
-name's inode number when a rename's reply is lost, so the placeholder's number there proves
-nothing. The empty placeholder therefore stays at the destination name after an unconfirmed
-rename, a check that cannot read the name, a lost reply to its creation, or if Strata stops before
-the rename.
+the item over it. For a folder, and for a file on a
+[FUSE daemon over remote storage](#fuse-daemons-over-remote-storage), it checks that the name is
+free, then renames. If the rename fails with an errno that shows it did not happen, the
+placeholder is removed only while the name still holds it unchanged. After one that may hide a lost
+reply (`EIO`, `ETIMEDOUT`, `ENOENT` and the like), nothing is removed: the item counts as placed
+only if its old name is gone and the new one reports its identity, and otherwise the result is
+reported as unconfirmed. sshfs keeps a name's inode number when a rename's reply is lost, so the
+placeholder's number there proves nothing. The empty placeholder therefore stays at the destination
+name after an unconfirmed rename, a check that cannot read the name, a lost reply to its creation,
+or if Strata stops before the rename.
 
 What it risks, and why that is low:
 
@@ -239,6 +247,10 @@ What it risks, and why that is low:
   folder that arrives in that instant is replaced, and ntfs-3g leaves an entry named after the
   cut beside it. rclone merges a folder into any folder that holds the name, so there one that
   arrives in that instant is merged into, and its files of the same name are replaced.
+- **A file on a FUSE daemon over remote storage is renamed only to a name just found free.** A
+  file created at the name between the check and the rename is replaced, even by a program that
+  creates it exclusively, as with GLib. The placeholder that closes this window elsewhere would
+  cost the placed file its contents there.
 
 Copying into a name created exclusively would protect an arrival completely, but it costs more than
 it protects. It rewrites every byte, and a file written during the copy stays behind at the source.
@@ -1227,7 +1239,7 @@ since, is passed over without a report. Redo fixes the names again.
 
 ### The conflict prompt
 
-Before a paste asks about conflicts, it works out, off the GTK thread, the name each item will get,
+Before a paste asks about conflicts, it works out, off the UI thread, the name each item will get,
 and looks for an existing item, a broken link included, under that name. Where that name is
 another, the prompt says so first ("“a:b” will be saved as “a_b” in this location."), so copying
 `a:b` onto a stick that holds `a_b` offers Replace or Keep Both instead of failing with "already
@@ -1277,7 +1289,7 @@ naming a new archive is refused before anything changes where the folder's rules
 mount has learned from refusals, would store the name as another, and the message names what the
 location cannot hold: the characters, each quoted and given by code point where it shows nothing of
 its own (`U+0009`, `U+0301`), a leading space (MTP) or a trailing space or period, a device name
-Windows reserves, or the length. The 10xer create and rename prompts check the name off the GTK
+Windows reserves, or the length. The 10xer create and rename prompts check the name off the UI
 thread before they close and stay open with that message. A rename is held to the length of a file,
 since Samba's shorter limit for folders applies only to the folders it creates. Names Strata
 chooses itself, such as "new folder", are not checked.
@@ -1470,6 +1482,13 @@ budget once more. A folder that empties goes at once and costs no wait. A folder
 for its leftovers does not stop the rest of a Delete or cleanup: everything else is removed, the
 folder and the folders above it stay, and the error names it. Any other error stops the removal at
 once.
+
+Strata never has a folder open when it removes it. An SMB server only marks a folder that a client
+still has open as pending deletion: `rmdir` succeeds, but the server keeps listing the folder, which
+`stat` and `open` then report missing, until that handle closes. A Delete and an extraction's stage
+therefore hold each folder they will remove with an `O_PATH` descriptor, which opens nothing on the
+server, and read its names through a descriptor of their own that is closed at once. A move's
+source deletions and an extraction's cleanup close their descriptor of a folder before removing it.
 
 ### Naming what holds it
 
@@ -1832,7 +1851,7 @@ waits off the interface thread and bounds how many workers they can hold.
 
 ### Off the interface thread
 
-The GTK main thread is marked at start (`crates/strata-core/src/util/ui_thread.rs`), and every seam that touches the
+The UI thread is marked at start (`crates/strata-core/src/util/ui_thread.rs`), and every seam that touches the
 disk asserts that it runs elsewhere, also outside main-loop dispatch: the syscall seam, the probes,
 mount-table reads and the settings writer. What the interface needs from the disk it asks of a
 worker:
@@ -1853,10 +1872,8 @@ worker:
   link is undone, and a destination that cannot be checked is written only by an exclusive create,
   which never replaces.
 - Search results are checked on the search worker, and only hits proven gone are dropped.
-- A media preview's audio output is built, opened, played, paused and closed on one audio worker,
-  GStreamer's start-up included, since starting GStreamer can scan its plugins and rewrite its
-  registry in the cache folder, building the output loads sound plugins, opening it opens the
-  device and closing it can wait on the sound server.
+- A media preview's audio output is streamed, drained, and closed on Rune's audio worker
+  (`rune::AudioOutput`), keeping device writes and draining off the UI thread.
 - The file chooser reads a downloaded link's image type, checks that an earlier download of the
   same link is still there and gives it its image extension on a worker; Open waits for that step.
 - Programs and terminals are resolved and started on a worker, since starting a child waits until
@@ -1878,10 +1895,9 @@ worker:
 
 The exceptions are:
 
-- The reads at start, before the first window shows: Strata's settings and state files, GTK's
-  bookmarks file, the install marker beside Strata's executable and the check for a Flatpak
-  sandbox. The bundled font Strata writes at start is read by fontconfig whenever it lays out
-  text. Before any of them, and before anything asks GIO for its default VFS, which waits about
+- The reads at start, before the first window shows: Strata's settings and state files, the shared
+  `gtk-3.0/bookmarks` file, the install marker beside Strata's executable and the check for a Flatpak
+  sandbox. Before any of them, and before anything asks GIO for its default VFS, which waits about
   25 s on a `gvfsd` that does not answer, Strata checks in a subprocess that GVfs answers within
   2 s; if it does not, Strata restarts with GIO's local file and volume backends. Loading the
   settings already asks GIO for its default VFS, so a debug build stops at that check if anything
@@ -1898,9 +1914,9 @@ The exceptions are:
   while the daemon of such a FUSE mount (ntfs-3g, exfat-fuse) was stopped. Once the monitor exists,
   later mount changes did not block it.
 - GIO's checks of an application's program while it lists or launches applications
-  (`GDesktopAppInfo`), and the toolkit's own resources (icons, fonts, styles, MIME data) from
-  system paths. Text previews take their languages from GtkSourceView's bundled and system
-  folders and never read the user's own `gtksourceview-5` folder.
+  (`GDesktopAppInfo`), and system resources (fonts, desktop icons, MIME data) from
+  system paths. Syntax highlighting uses bundled `syntect` definitions compiled into
+  `strata-components` and never reads user syntax directories.
 - On a GVfs location, a stream whose open or create succeeds just as it is cancelled (a text
   preview, a camera thumbnail, New File, a copy's hidden stage). GLib then frees it itself, and its
   close is one request to the GVfs backend on the interface thread. These opens keep their cancel,
@@ -2056,7 +2072,7 @@ filesystem stores are under [Names](#names).
 | SMB/CIFS | client-side only | no | server-dependent | usually case-insensitive; a file unlinked while open stays as `.__smbfile_silly…` until its last handle closes, and a folder with a file open below it cannot be renamed (see [Files that are still open](#files-that-are-still-open)) |
 | sshfs | rejects flags | rejects flags | not used | each link reports its own inode number; reports "exists" as `EPERM`; files take the [reserved-name step](#the-reserved-name-step-and-its-risk); without the server's `posix-rename@openssh.com` extension its rename over the placeholder fails with `EPERM`, so moved, restored and staged files are copied, and file renames, archive publication and setting a file aside fail |
 | 9p (WSL2, QEMU), ceph, eCryptfs | rejects flags | rejects flags | yes | |
-| vboxsf, rclone, s3fs | rejects flags | rejects flags | no | files take the [reserved-name step](#the-reserved-name-step-and-its-risk); vboxsf refuses to rename over an empty folder, and rclone and s3fs are [FUSE daemons over remote storage](#fuse-daemons-over-remote-storage), so their folders take that step too, and a folder copied to rclone or s3fs is made under its final name |
+| vboxsf, rclone, s3fs | rejects flags | rejects flags | no | files take the [reserved-name step](#the-reserved-name-step-and-its-risk); vboxsf refuses to rename over an empty folder, and rclone and s3fs are [FUSE daemons over remote storage](#fuse-daemons-over-remote-storage), so their folders take that step too, their files take it without a placeholder, and a folder copied to rclone or s3fs is made under its final name |
 | mergerfs | rejects flags | rejects flags | within a branch | |
 | overlayfs | yes | yes | yes | lower-layer folders cannot be renamed without `redirect_dir` |
 
@@ -2124,14 +2140,14 @@ that the racily clean check, the wait for SMB's deferred close and the emulated 
 read, and set a paste's batch limits and clock.
 
 The seam, the probes, mount-table reads and the settings writer assert that no call runs on the
-interface thread. That thread is marked at start, and GTK tests mark the thread they run on, so a
+interface thread. That thread is marked at start, and UI tests mark the thread they run on, so a
 call outside main-loop dispatch is caught too; only the named start-up and exit exceptions take a
 scoped `ui_thread::allow`. A test that checks that the window keeps running while a call hangs
 parks the call with a seam racer that waits on `test_support::Gate`, pumps the main loop until the
 call is reached, checks that nothing waited for it, then releases it. Lane tests hand the lanes'
 state the time, past 2 s and 10 s, instead of waiting. The [main-thread I/O audit and the stall
-watchdog](testing.md#main-thread-io-audit) look for calls the asserts cannot see, inside GLib
-and GTK.
+watchdog](testing.md#main-thread-io-audit) look for calls the asserts cannot see, including inside
+GLib.
 
 For [files that are still open](#files-that-are-still-open) they emulate each mount family's
 leftovers: the name NFS, SMB or FUSE gives a file unlinked while open, which references count (any

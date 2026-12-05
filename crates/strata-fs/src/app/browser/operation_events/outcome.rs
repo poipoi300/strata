@@ -109,6 +109,7 @@ impl Browser {
                 retryable_locations,
                 has_non_retryable_failures,
                 message,
+                blocker,
                 ..
             } => {
                 self.remove_deleted_locations(&deleted_locations, outcome.rescanning);
@@ -118,6 +119,7 @@ impl Browser {
                     message,
                     retryable_locations,
                     has_non_retryable_failures,
+                    blocker,
                     report: outcome.take_report(),
                 });
             }
@@ -168,6 +170,7 @@ impl Browser {
                 message,
                 retryable_locations: Vec::new(),
                 has_non_retryable_failures: true,
+                blocker: None,
                 report: outcome.take_report(),
             });
         }
@@ -201,7 +204,10 @@ impl Browser {
             }
             _ => return,
         };
-        self.emit(BrowserEvent::ArchiveCompleted { select_name });
+        self.emit(BrowserEvent::ArchiveCompleted {
+            select_name,
+            cancelled: false,
+        });
     }
 
     fn publish_entry_outcome(self: &Rc<Self>, outcome: &Outcome<'_>, event: OperationEvent) {
@@ -225,8 +231,6 @@ impl Browser {
         self.refresh_unmonitored_operation_locations(context, None);
     }
 
-    /// An unmonitored folder shows what a restore put back, or failed to,
-    /// only after a reload.
     fn refresh_unmonitored_restore_locations(
         self: &Rc<Self>,
         context: &OperationContext,
@@ -314,6 +318,7 @@ impl Browser {
         if outcome.completion.archiving {
             self.emit(BrowserEvent::ArchiveCompleted {
                 select_name: String::new(),
+                cancelled: true,
             });
         }
         self.emit(BrowserEvent::OperationCancelled {

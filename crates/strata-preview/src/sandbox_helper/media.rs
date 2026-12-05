@@ -19,6 +19,8 @@ use super::{
     read_limited, stop_child,
 };
 
+mod webp;
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 const HARDWARE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -61,6 +63,9 @@ fn stream(
     writer: &mut impl Write,
 ) -> Result<(), String> {
     let size = media_preview_size(size)?;
+    if webp::is_animated_webp_file(input) {
+        return webp::stream(input, size, start_tick, writer).map_err(|error| error.to_string());
+    }
     let mode = if audio_only {
         ProbeMode::SkipArtwork
     } else {
@@ -206,9 +211,10 @@ fn metadata(
     let format_name = value["format"]["format_name"].as_str().unwrap_or("");
     let gif_period_us = (video.is_some() && format_name == "gif" && duration < 30.0)
         .then_some((duration * 1_000_000.0).ceil() as u64);
-    let raw_video = format_name
-        .split(',')
-        .any(|name| matches!(name.trim(), "h264" | "hevc"));
+    let raw_video = video.is_some()
+        && format_name
+            .split(',')
+            .any(|name| matches!(name.trim(), "h264" | "hevc"));
     let duration = if gif_period_us.is_some() {
         30.0
     } else {
@@ -257,6 +263,7 @@ fn metadata(
         audio: audio.is_some(),
         duration_us: (duration * 1_000_000.0).ceil() as u64,
         start_tick,
+        raw_video,
     }
     .validate(size, start_tick)?;
     Ok(Input {
@@ -278,9 +285,10 @@ pub(super) fn lower_background_priority(operation: &str) {
 
 fn ffmpeg_command(backend: &Backend) -> Command {
     let mut command = Command::new(&runtime::current().prlimit);
-    command.args(["--core=0", "--fsize=536870912"]);
+    command.arg("--core=0");
+    // GPU drivers reserve sparse memfds and large virtual ranges.
     if *backend == Backend::Software {
-        command.arg("--as=2147483648");
+        command.args(["--fsize=536870912", "--as=2147483648"]);
     }
     command.args([
         "--",
@@ -293,8 +301,6 @@ fn ffmpeg_command(backend: &Backend) -> Command {
         "-max_pixels",
         "50000000",
         "-threads",
-        "2",
-        "-thread_queue_size",
         "2",
         "-filter_threads",
         "1",
@@ -353,12 +359,13 @@ pub(super) fn run_peaks(input: &Path, output: &Path) -> Result<(), String> {
     result.map_err(|error| error.to_string())
 }
 
-/// One software keyframe decode per cell, each an input seek, so the cost
-/// scales with the cell count rather than the file length.
 pub(super) fn run_storyboard(input: &Path, output: &Path, cell_edge: u32) -> Result<(), String> {
     use media::storyboard::{self, Sheet};
 
     let mut writer = std::fs::File::create(output).map_err(|error| error.to_string())?;
+    if webp::is_animated_webp_file(input) {
+        return Err("Animations have no storyboard".into());
+    }
     let edge = cell_edge.clamp(storyboard::MIN_CELL_EDGE, storyboard::MAX_CELL_EDGE) as i32;
     let info = probe(
         input,
