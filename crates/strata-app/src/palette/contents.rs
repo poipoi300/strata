@@ -6,7 +6,12 @@
 //! semantic matches, which replace them. Both run off the UI thread; an answer for any other
 //! query, or after the palette left Contents mode, is dropped.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, hash_map::Entry},
+    rc::Rc,
+    time::Duration,
+};
 
 use rune::Tx;
 use strata_components::search_palette::{Answer, Hint, IdleText, PaletteItem, PaletteMode};
@@ -35,7 +40,7 @@ const LIMIT: usize = 50;
 #[derive(Default)]
 pub(super) struct Contents {
     index: ContentIndex,
-    /// Each hit shown, by its id: its path.
+    /// Each hit shown, by its row's [`id`].
     pub(super) hits: HashMap<String, ContentHit>,
     /// The hybrid search waiting for typing to pause.
     pause: Rc<RefCell<Option<glib::SourceId>>>,
@@ -183,9 +188,17 @@ fn show(
     tx: &mut Tx,
 ) -> bool {
     let preferences = shell::preferences(app);
-    let items = hits.iter().map(|hit| item(hit, preferences)).collect();
+    let mut shown = HashMap::new();
+    let mut items = Vec::new();
+    for hit in hits {
+        // Hits come best first: a weaker passage at a place already shown adds no row.
+        if let Entry::Vacant(slot) = shown.entry(id(&hit)) {
+            items.push(item(slot.key().clone(), &hit, preferences));
+            slot.insert(hit);
+        }
+    }
     let contents = &mut app.palette.contents;
-    contents.hits = hits.into_iter().map(|hit| (id(&hit), hit)).collect();
+    contents.hits = shown;
     let mut answer = Answer::new(generation, items);
     match mode {
         ContentMode::Exact => contents.exact = generation,
@@ -209,8 +222,15 @@ fn failed(app: &mut App, generation: u64, detail: &str, tx: &mut Tx) -> bool {
     app.palette.state.deliver(answer, tx).changed
 }
 
+/// A hit's row id: its path and place, so each page or passage of a file is its own row. The
+/// place, after the last `#`, never holds one, so no two hits share an id.
 fn id(hit: &ContentHit) -> String {
-    hit.path.to_string_lossy().into_owned()
+    let path = hit.path.to_string_lossy();
+    match hit.place {
+        Some(ContentPlace::Page(page)) => format!("{path}#page={page}"),
+        Some(ContentPlace::Time(at)) => format!("{path}#t={}", at.as_millis()),
+        None => format!("{path}#"),
+    }
 }
 
 /// Where in its file a hit lies, as its row shows it: `p. 4`, `1:25` or `1:02:03`.
@@ -229,9 +249,9 @@ pub(super) fn badge(place: ContentPlace) -> String {
     }
 }
 
-/// A hit's row: its name and place over the passage that matched, named by its path.
-fn item(hit: &ContentHit, preferences: &Preferences) -> PaletteItem {
-    let path = id(hit);
+/// A hit's row `id`: its name and place over the passage that matched, named by its path.
+fn item(id: String, hit: &ContentHit, preferences: &Preferences) -> PaletteItem {
+    let path = hit.path.to_string_lossy().into_owned();
     let name = hit
         .path
         .file_name()
@@ -246,7 +266,7 @@ fn item(hit: &ContentHit, preferences: &Preferences) -> PaletteItem {
         Some(badge) => format!("{path}, {badge}"),
         None => path.clone(),
     };
-    let item = PaletteItem::new(path, name.clone(), detail)
+    let item = PaletteItem::new(id, name.clone(), detail)
         .detail_matched(marks)
         .icon(IconName::File)
         .icon_key(crate::entry_icon::icon_for_name(&name))

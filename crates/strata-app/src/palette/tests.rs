@@ -542,7 +542,8 @@ fn search_palette_thumbnails_preferences_scroll_cancellation_and_worn_race() {
 }
 
 /// A stand-in `media-index` on `socket`: status says idle, an exact search finds one PDF page,
-/// and a hybrid search adds an audio passage.
+/// and a hybrid search adds another page of that PDF, a second passage of the first page and an
+/// audio passage.
 struct FakeIndex {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -571,10 +572,14 @@ impl FakeIndex {
                 let request: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let page = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.9,
                     "page": 4, "snippet": "the <mark>quarterly</mark> figures"});
+                let later = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.8,
+                    "page": 9, "snippet": "<mark>quarterly</mark> outlook"});
+                let again = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.75,
+                    "page": 4, "snippet": "last <mark>quarterly</mark> report"});
                 let passage = serde_json::json!({"path": audio, "kind": "audio", "score": 0.7,
                     "time_range": [85.0, 115.0], "snippet": "about the <mark>quarterly</mark> call"});
                 let hits = match request["mode"].as_str() {
-                    Some("hybrid") => vec![page, passage],
+                    Some("hybrid") => vec![page.clone(), later, again, passage],
                     _ => vec![page],
                 };
                 let reply = serde_json::json!({"protocol_version": 1, "ok": true,
@@ -636,7 +641,8 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
             close_k(&mut h);
 
             // 2. With it, Tab switches the typed query to contents and remembers the choice;
-            // exact hits show first, then the hybrid answer replaces them.
+            // exact hits show first, then the hybrid answer replaces them: one row for each
+            // place in a file, each opening its own hit.
             h.runtime()
                 .update(|a, _| shell::saved(a).change(|s| s.content_search = true));
             open_k(&mut h);
@@ -644,14 +650,27 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
             press(&mut h, Key::Tab, Mods::default());
             assert!(contents_open(&h) && shell::preferences(h.app()).search_contents);
             assert_eq!(focused(&mut h).as_deref(), Some("palette-field"));
-            settle(&mut h, Some(2));
+            settle(&mut h, Some(3));
             let items = h.app().palette.state.items().to_vec();
             let badges: Vec<_> = items.iter().map(|i| i.badge.clone()).collect();
             assert_eq!(
                 badges,
                 [
                     Some(super::contents::badge(ContentPlace::Page(4))),
+                    Some(super::contents::badge(ContentPlace::Page(9))),
                     Some("1:25".to_owned())
+                ]
+            );
+            let places: Vec<_> = items
+                .iter()
+                .map(|item| h.app().palette.contents.hits[&item.id].place)
+                .collect();
+            assert_eq!(
+                places,
+                [
+                    Some(ContentPlace::Page(4)),
+                    Some(ContentPlace::Page(9)),
+                    Some(ContentPlace::Time(std::time::Duration::from_secs(85)))
                 ]
             );
             let first = &items[0];
@@ -663,7 +682,7 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
             open_k(&mut h);
             assert!(contents_open(&h));
             type_q(&mut h, "quarterly");
-            settle(&mut h, Some(2));
+            settle(&mut h, Some(3));
             press(&mut h, Key::Enter, Mods::default());
             assert!(h.run_until(PATIENCE, |h| !h.app().palette.state.is_open()
                 && view::browser_holds(h).0 == ["report.pdf"]));
