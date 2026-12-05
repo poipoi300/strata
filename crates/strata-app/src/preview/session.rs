@@ -210,6 +210,8 @@ pub(super) fn show_after_focus_change(
     app.preview.reload_on_tab_shown = false;
     app.preview.pending_focus = Some((entry.clone(), depth));
     app.preview.loader.cancel();
+    // The selected file loads after the pause: a place armed for another file goes.
+    super::jump::loading(app, &entry.location, None);
     let later = app.preview.loader.later.clone();
     let slot = app.preview.focus_timer.clone();
     let source = glib::timeout_add_local_once(FOCUS_PREVIEW_DELAY, move || {

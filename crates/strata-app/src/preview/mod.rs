@@ -1349,19 +1349,19 @@ pub(crate) fn show_search_file(
         listable: MetadataValue::Unknown,
         recent_uri: None,
     };
-    let Some(place) = place else {
-        jump::forget(app);
-        session::show(app, entry, app.browser.active_depth(), tx);
-        return;
-    };
-    jump::arm(app, entry.location.clone(), place);
-    session::show(app, entry.clone(), app.browser.active_depth(), tx);
-    // Already shown: it loads again, to open there in a new viewer that lays out afresh.
-    if jump::waiting(app) {
+    match place {
+        Some(place) => jump::arm(app, entry.location.clone(), place),
+        None => jump::forget(app),
+    }
+    // A hit loads its file even when shown, opening it afresh as another file does.
+    let shown = app.preview.current.as_ref();
+    if shown.is_some_and(|current| current.location == entry.location) {
+        app.preview.drawer.reset_find();
+        app.preview.loader.cancel();
         app.preview.viewer.stop();
         app.preview.viewer = Viewer::Empty;
-        load::start(app, entry);
     }
+    session::show(app, entry, app.browser.active_depth(), tx);
 }
 
 pub(crate) fn show_entry(app: &mut App, entry: FileEntry, depth: Option<usize>, tx: &mut Tx) {

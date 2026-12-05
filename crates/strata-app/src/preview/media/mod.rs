@@ -19,7 +19,7 @@ use strata_desktop::keys::{
     Keys as Shown,
     bindings::{MEDIA_MUTE, MEDIA_NEXT, MEDIA_PLAY_PAUSE, MEDIA_PREVIOUS},
 };
-use strata_fs::services::{SandboxedMedia, is_raw_video_stream};
+use strata_fs::services::{SandboxedMedia, content_search::ContentPlace, is_raw_video_stream};
 
 use super::{
     labels,
@@ -423,6 +423,19 @@ pub(super) fn refresh_listing(app: &mut App) -> bool {
     changed
 }
 
+/// A file operation held the decoder: the file loads again, still at a content-search hit's
+/// time the stream had not reached.
+fn retry_held(app: &mut App, entry: &FileEntry, start: Option<Duration>, tx: &mut Tx) -> bool {
+    if let Some(at) = start {
+        super::jump::arm(app, entry.location.clone(), ContentPlace::Time(at));
+    }
+    let retried = super::load::handle_held_for_operation(app, entry, tx);
+    if !retried && start.is_some() {
+        super::jump::forget(app);
+    }
+    retried
+}
+
 /// A pump's events for the player `viewer`, dropped when it has gone.
 fn received(app: &mut App, (viewer, session): (u64, u64), events: Received, tx: &mut Tx) -> bool {
     let later = app.preview.loader.later.clone();
@@ -436,13 +449,14 @@ fn received(app: &mut App, (viewer, session): (u64, u64), events: Received, tx: 
     let frame = stream.receive(session, events, now);
     let promoted = media.family == Some(Family::Audio) && stream.has_video();
     let held = stream.error() == Some(strata_core::file_activity::HELD_FOR_OPERATION);
+    let start = stream.chosen_start();
     if promoted {
         media.promote_to_video(later.clone(), tx);
     }
     media.show(frame, now);
     if held {
         let entry = media.entry.clone();
-        if super::load::handle_held_for_operation(app, &entry, tx) {
+        if retry_held(app, &entry, start, tx) {
             return true;
         }
     }
@@ -878,10 +892,11 @@ pub(super) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if let Some(stream) = &mut media.stream {
         let frame = stream.advance(clock, tx);
         let held = stream.error() == Some(strata_core::file_activity::HELD_FOR_OPERATION);
+        let start = stream.chosen_start();
         media.show(frame, clock);
         if held {
             let entry = media.entry.clone();
-            if super::load::handle_held_for_operation(app, &entry, tx) {
+            if retry_held(app, &entry, start, tx) {
                 return true;
             }
         }

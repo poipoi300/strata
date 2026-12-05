@@ -316,6 +316,11 @@ impl Stream {
         self.start_percent = 0;
     }
 
+    /// The time chosen with [`Self::start_at`] while the header has not taken it.
+    pub(super) fn chosen_start(&self) -> Option<Duration> {
+        self.chosen.map(Duration::from_micros)
+    }
+
     /// Plays from the start again at the end, as a GIF does.
     pub(super) fn set_loop(&mut self, looped: bool) {
         self.looped = looped;

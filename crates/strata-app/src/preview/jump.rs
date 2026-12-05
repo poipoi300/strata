@@ -4,8 +4,9 @@
 //!
 //! A hit always loads its file, and its place travels with that one load: the load takes it
 //! when it starts (or, deferred while the drawer is suspended, when it does start), and only
-//! that load's result opens at it. The place goes when its load ends, whatever it showed, when
-//! another file loads, or when the preview lets go of the file.
+//! that load's result opens at it, or its retry when a file operation held the decoder before
+//! it reached the time. The place goes when its load ends, whatever it showed, when another file
+//! loads or is selected, or when the preview lets go of the file.
 
 use strata_core::model::Location;
 use strata_fs::services::{PreviewRequestId, content_search::ContentPlace};
@@ -26,14 +27,6 @@ pub(super) fn arm(app: &mut App, location: Location, place: ContentPlace) {
         place,
         request: None,
     });
-}
-
-/// Whether an armed place waits for a load to start.
-pub(super) fn waiting(app: &App) -> bool {
-    app.preview
-        .jump
-        .as_ref()
-        .is_some_and(|jump| jump.request.is_none())
 }
 
 /// A load of `location` starts as `request`, or is deferred (`None`): it carries the place

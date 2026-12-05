@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-use std::path::Path;
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+    time::Duration,
+};
 
+use strata_core::file_activity::HELD_FOR_OPERATION;
 use strata_fs::services::{PreviewContent, content_search::ContentPlace};
 
 use super::*;
-use crate::test_support::PATIENCE;
+use crate::{preview::media::START_DECODER, test_support::PATIENCE};
 
 fn pdf() -> PreviewContent {
     PreviewContent::Pdf {
@@ -71,13 +76,23 @@ hosted_test!(content_search_hits_open_pdfs_at_their_page, |h| {
     p.answer(hit(&mut h, &p, &other, None), pdf());
     assert!(shows_page(&mut h, 0));
 
-    // Another hit in the PDF shown loads it again, there, as a new viewer that lays out.
+    // Another hit in the PDF shown loads it again, there, as a new viewer that lays out, and
+    // ends a Find left open in it as another file does.
     let (shown, _) = pdf_page(&h).expect("other.pdf shown");
+    upd(&mut h, |a, _| a.preview.drawer.start_find("alpha"));
     p.answer(hit(&mut h, &p, &other, Some(5)), pdf());
     assert!(h.run_until(PATIENCE, |h| {
         let laid_out = matches!(&h.app().preview.viewer,
             Viewer::Pdf(pdf) if pdf.state.visible().contains(&4));
         laid_out && pdf_page(h).is_some_and(|(viewer, page)| viewer != shown && page == 4)
+    }));
+    assert!(!h.app().preview.drawer.is_finding());
+
+    // So does a hit with no page.
+    let (shown, _) = pdf_page(&h).expect("other.pdf shown");
+    p.answer(hit(&mut h, &p, &other, None), pdf());
+    assert!(h.run_until(PATIENCE, |h| {
+        pdf_page(h).is_some_and(|(viewer, _)| viewer != shown)
     }));
 
     // A hit's page goes with its load: a load of another file, or the preview letting go of
@@ -89,6 +104,21 @@ hosted_test!(content_search_hits_open_pdfs_at_their_page, |h| {
     hit(&mut h, &p, &other, Some(12));
     upd(&mut h, crate::preview::session::close);
     p.answer(plain(&mut h, &p, &other), pdf());
+    assert!(shows_page(&mut h, 0));
+
+    // A selection moving off a hit's file while it loads takes its page with it, even when it
+    // comes back before anything else loads.
+    hit(&mut h, &p, &report, Some(12));
+    let notes = file_entry(dir.path().join("notes.txt"));
+    let back = file_entry(report.clone());
+    let asked = p.count();
+    upd(&mut h, move |a, tx| {
+        crate::preview::session::show_after_focus_change(a, notes, None, tx);
+        crate::preview::session::show_after_focus_change(a, back, None, tx);
+    });
+    assert!(h.app().preview.jump.is_none());
+    p.wait_for(&mut h, asked);
+    p.answer(asked, pdf());
     assert!(shows_page(&mut h, 0));
 
     // A hit whose preview fails takes its page with it.
@@ -113,3 +143,51 @@ hosted_test!(content_search_hits_open_pdfs_at_their_page, |h| {
     assert!(shows_page(&mut h, 19));
     assert!(h.app().preview.jump.is_none());
 });
+
+thread_local! {
+    static HELD: Cell<bool> = const { Cell::new(false) };
+    static TICKS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A 10 s clip whose decoders a file operation holds while [`HELD`] is set; records where each
+/// started one starts.
+fn held_while(media: SandboxedMedia, tick: u32) -> Result<Session, String> {
+    if HELD.get() {
+        return Err(HELD_FOR_OPERATION.to_owned());
+    }
+    TICKS.with_borrow_mut(|ticks| ticks.push(tick));
+    video_10s(media, tick)
+}
+
+hosted_test!(
+    content_search_hits_held_before_their_time_start_there,
+    |h| {
+        let p = Recorded::default();
+        let dir = listed_with(&mut h, &[("clip.mp4", "")]);
+        disable_auto_preview(&mut h);
+        install(&mut h, &p);
+        let clip = dir.path().join("clip.mp4");
+        HELD.set(true);
+        START_DECODER.set(Some(held_while));
+
+        // The decoder stays held past its own retries, before the clip's header: the clip loads
+        // again, and once the operation ends it starts at the hit's time.
+        let asked = p.count();
+        let path = clip.clone();
+        upd(&mut h, move |a, tx| {
+            let place = Some(ContentPlace::Time(Duration::from_secs(4)));
+            crate::preview::show_search_file(a, &path, "clip.mp4".to_owned(), place, tx);
+        });
+        p.wait_for(&mut h, asked);
+        p.answer_as(asked, "video/mp4", sandboxed(clip.clone(), false));
+        p.wait_for(&mut h, asked + 1);
+        HELD.set(false);
+        p.answer_as(asked + 1, "video/mp4", sandboxed(clip, false));
+        let tick = strata_preview::media::seek_tick(4_000_000, 10_000_000);
+        let started = h.run_until(PATIENCE, |_| {
+            TICKS.with_borrow(|ticks| ticks.contains(&tick))
+        });
+        START_DECODER.set(None);
+        assert!(started, "{:?}", TICKS.with_borrow(Clone::clone));
+    }
+);
