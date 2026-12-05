@@ -548,6 +548,7 @@ fn render_password_prompt(
     tx: &mut Tx,
 ) {
     let focus = app.preview.loader.take_focus_archive(expected);
+    super::jump::forget(app);
     app.preview.outgoing_audio_art = None;
     app.preview.header_source = Some((entry.clone(), None));
     app.preview.header = identity_for(&app.look, entry, None);
@@ -620,6 +621,7 @@ fn render_failed(
         }
         app.preview.loader.focus_archive_on_ready = false;
     }
+    super::jump::forget(app);
     if message == INCORRECT_ARCHIVE_PASSWORD {
         render_password_prompt(app, (expected, entry), Some(tr(message)), tx);
         return;
@@ -643,6 +645,7 @@ pub(super) fn render_ready(app: &mut App, loaded: Preview, tx: &mut Tx) {
     app.preview.header_source = Some((loaded.entry.clone(), Some(loaded.content_type.clone())));
     app.preview.header = identity_for(&app.look, &loaded.entry, Some(&loaded.content_type));
     app.preview.viewer = build_ready_viewer(app, loaded, focus_archive, tx);
+    super::jump::forget(app);
     app.preview.outgoing_audio_art = None;
     if !matches!(app.preview.viewer, Viewer::Media(_)) {
         app.preview.media_checks.stop();

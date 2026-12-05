@@ -90,4 +90,41 @@ hosted_test!(content_search_hits_open_pdfs_at_their_page, |h| {
         pdf_page(h).is_some_and(|(viewer, page)| viewer != shown && page == 0)
     }));
     assert!(h.app().preview.jump.is_none());
+
+    // A hit dismissed while it loads never comes back with a plain preview of its file.
+    let pdf_answer = || PreviewContent::Pdf {
+        png: png(80, 110),
+        page: 0,
+        pages: 30,
+        text_layer: None,
+    };
+    let other = dir.path().join("other.pdf");
+    let (hit, plain) = (other.clone(), other.clone());
+    let asked = p.count();
+    upd(&mut h, move |a, tx| {
+        let place = Some(ContentPlace::Page(12));
+        crate::preview::show_search_file(a, &hit, "other.pdf".to_owned(), place, tx);
+        crate::preview::session::close(a, tx);
+    });
+    p.wait_for(&mut h, asked);
+    let asked = p.count();
+    upd(&mut h, move |a, tx| {
+        crate::preview::session::show(a, file_entry(plain), None, tx);
+    });
+    p.wait_for(&mut h, asked);
+    p.answer(asked, pdf_answer());
+    assert!(h.run_until(PATIENCE, |h| pdf_page(h).is_some_and(|(_, page)| page == 0)));
+
+    // A hit opened while the drawer is suspended (too narrow) opens at its page once it shows.
+    set_drawer_suspended(&mut h, true);
+    let report = dir.path().join("report.pdf");
+    let asked = p.count();
+    upd(&mut h, move |a, tx| {
+        let place = Some(ContentPlace::Page(7));
+        crate::preview::show_search_file(a, &report, "report.pdf".to_owned(), place, tx);
+    });
+    set_drawer_suspended(&mut h, false);
+    p.wait_for(&mut h, asked);
+    p.answer(asked, pdf_answer());
+    assert!(h.run_until(PATIENCE, |h| pdf_page(h).is_some_and(|(_, page)| page == 6)));
 });

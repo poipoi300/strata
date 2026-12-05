@@ -896,8 +896,8 @@ pub(super) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         .fold(changed, |changed, intent| apply(app, intent, tx) | changed)
 }
 
-/// The clip already shown plays from `at` (a content-search hit in it): a seek once its
-/// length is known, before that where it starts.
+/// The clip already shown plays from `at` (a content-search hit in it): a seek on its timeline
+/// once its length is known, else straight from the stream.
 pub(super) fn go_to(app: &mut App, at: Duration, tx: &mut Tx) {
     let Viewer::Media(media) = &mut app.preview.viewer else {
         return;

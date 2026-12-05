@@ -132,6 +132,10 @@ fn vid10(_: SandboxedMedia, t: u32) -> Result<Session, String> {
 fn aud10(_: SandboxedMedia, t: u32) -> Result<Session, String> {
     spawn(0, 0, true, 10_000_000, t, false)
 }
+/// A clip whose container gives no length.
+fn vid_unknown(_: SandboxedMedia, t: u32) -> Result<Session, String> {
+    spawn(16, 16, false, media::MAX_DURATION_US, t, false)
+}
 fn brief(_: SandboxedMedia, t: u32) -> Result<Session, String> {
     spawn(16, 16, false, 200_000, t, false)
 }
@@ -530,9 +534,10 @@ fn run_chosen_start(mut h: Offscreen) {
 
     let dir = tempfile::tempdir().unwrap();
     let at = Duration::from_secs(4);
-    let cases: [(Start, &str, &str); 2] = [
+    let cases: [(Start, &str, &str); 3] = [
         (aud10, "talk.mp3", "audio/mpeg"),
         (vid10, "clip.mp4", "video/mp4"),
+        (vid_unknown, "stream.mkv", "video/x-matroska"),
     ];
     for (start, name, mime) in cases {
         let (path, _g) = fixture(&dir, name);
@@ -557,7 +562,14 @@ fn run_chosen_start(mut h: Offscreen) {
             let place = Some(ContentPlace::Time(later));
             crate::preview::jump::arm(a, Location::local(path), place, tx);
         });
-        wait(&mut h, |m| m.s.position_us >= 6_900_000);
+        // At once, not at the decoder's next restart.
+        assert_eq!(ls(&h).chosen, None, "{name}");
+        let tick = media::seek_tick(7_000_000, 10_000_000);
+        assert!(
+            h.run_until(PATIENCE, |_| ticks().contains(&tick)),
+            "{name}: {:?}",
+            ticks()
+        );
         close(&mut h);
     }
 }

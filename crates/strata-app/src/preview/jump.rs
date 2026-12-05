@@ -11,14 +11,16 @@ use strata_fs::services::content_search::ContentPlace;
 use super::Viewer;
 use crate::App;
 
-/// Shows `location`'s preview at `place`: the viewer already showing it moves there, and a
+/// Shows `location`'s preview at `place`: a PDF or clip already showing it moves there, and a
 /// preview still to load opens there. `None` shows it as usual.
 pub(crate) fn arm(app: &mut App, location: Location, place: Option<ContentPlace>, tx: &mut Tx) {
     app.preview.jump = None;
     let Some(place) = place else {
         return;
     };
-    let shown = !app.preview.loader.is_active()
+    let viewer = matches!(app.preview.viewer, Viewer::Pdf(_) | Viewer::Media(_));
+    let shown = viewer
+        && !app.preview.loader.is_active()
         && app
             .preview
             .current
@@ -41,6 +43,12 @@ fn move_to(app: &mut App, place: ContentPlace, tx: &mut Tx) {
         }
         ContentPlace::Time(at) => super::media::go_to(app, at, tx),
     }
+}
+
+/// The load a place was armed for ended, or the preview let go of its file: the place is
+/// dropped, whatever showed.
+pub(super) fn forget(app: &mut App) {
+    app.preview.jump = None;
 }
 
 /// A preview of `location` starts loading: a place armed for another file is dropped.
