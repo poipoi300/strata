@@ -34,7 +34,14 @@ pub(super) fn viewer(app: &mut App, loaded: Preview, tx: &mut Tx) -> Viewer {
             page,
             pages,
             text_layer,
-        } => pdf::viewer(entry, (&png, page, pages), text_layer),
+        } => {
+            let jump = super::jump::take_page(app, &entry.location);
+            let mut viewer = pdf::viewer(entry, (&png, page, pages), text_layer);
+            if let (Viewer::Pdf(pdf), Some(target)) = (&mut viewer, jump) {
+                pdf.state.jump_to_page(target, tx);
+            }
+            viewer
+        }
         PreviewContent::Image => unavailable(Some("The sandboxed renderer returned no preview")),
         PreviewContent::Media => {
             let reason = "The sandboxed renderer returned no preview";

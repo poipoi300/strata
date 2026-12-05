@@ -515,3 +515,40 @@ fn run_ease_in_and_resume(mut h: Offscreen) {
         assert!(ticks().contains(&media::seek_tick(2_500_000, 10_000_000)));
     });
 }
+
+#[test]
+fn content_search_hits_start_audio_and_video_at_their_time() {
+    crate::test_support::hosted(
+        MODULE,
+        "content_search_hits_start_audio_and_video_at_their_time",
+        run_chosen_start,
+    );
+}
+fn run_chosen_start(mut h: Offscreen) {
+    use strata_core::model::Location;
+    use strata_fs::services::content_search::ContentPlace;
+
+    let dir = tempfile::tempdir().unwrap();
+    let at = Duration::from_secs(4);
+    let cases: [(Start, &str, &str); 2] = [
+        (aud10, "talk.mp3", "audio/mpeg"),
+        (vid10, "clip.mp4", "video/mp4"),
+    ];
+    for (start, name, mime) in cases {
+        let (path, _g) = fixture(&dir, name);
+        let _d = DecGuard::set(start);
+        let armed = Location::local(path.clone());
+        h.runtime().update(move |a, _| {
+            crate::preview::jump::arm(a, armed, Some(ContentPlace::Time(at)));
+        });
+        open_at(&mut h, path, mime, false);
+        let tick = media::seek_tick(4_000_000, 10_000_000);
+        assert!(
+            h.run_until(PATIENCE, |_| ticks().contains(&tick)),
+            "{name}: {:?}",
+            ticks()
+        );
+        wait(&mut h, |m| m.s.position_us >= 3_900_000);
+        close(&mut h);
+    }
+}

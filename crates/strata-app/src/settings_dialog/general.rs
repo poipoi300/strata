@@ -492,6 +492,7 @@ fn search_section(ctx: PageCtx<'_>, menu_layer: &mut Vec<El>) -> Option<El> {
             prefs.search_open_files_directly,
             |s, v| s.search_open_files_directly = v,
         ),
+        super::content_search::row(ctx),
     ];
     rows.extend(search_limit_rows(ctx, menu_layer));
     group_card(&app.look, rows)

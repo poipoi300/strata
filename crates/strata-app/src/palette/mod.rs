@@ -6,13 +6,13 @@ use rune::{El, Tx};
 use strata_components::{
     context_menu::ContextMenuState,
     contract::EntryId,
-    search_palette::{By, PaletteIntent, PaletteState, Polled, SearchPalette},
+    search_palette::{By, PaletteIntent, PaletteMode, PaletteState, Polled, SearchPalette},
     thumbnails::Ticket,
 };
 use strata_core::model::FileEntry;
 use strata_desktop::keys::{
-    Map, Modifiers,
-    bindings::{JUMP_TO_FOLDER, SEARCH},
+    Map, Modifiers, Shown,
+    bindings::{FOCUS_NEXT, JUMP_TO_FOLDER, SEARCH},
 };
 use strata_fs::services::{NavigationHistory, SearchItem};
 
@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod act;
+mod contents;
 mod jump;
 pub(crate) mod menu;
 mod roots;
@@ -34,6 +35,8 @@ mod visits;
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) use contents::status_line as content_status_line;
 
 /// The palette's key: its dialog is `palette-dialog`, its field `palette-field`.
 const KEY: &str = "palette";
@@ -59,6 +62,9 @@ pub(crate) struct Palette {
     search: search::Snapshot,
     /// Each result shown, by its id: its path.
     found: HashMap<String, SearchItem>,
+    /// Whether Ctrl+K searches file contents ([`contents`]) rather than names.
+    contents_open: bool,
+    contents: contents::Contents,
     /// The result's menu ([`menu`]).
     menu: ContextMenuState,
     ids: Ids,
@@ -110,6 +116,8 @@ impl Part for Palette {
             asked: 0,
             search: search::Snapshot::default(),
             found: HashMap::new(),
+            contents_open: false,
+            contents: contents::Contents::default(),
             menu: ContextMenuState::default(),
             ids: setup.ids.clone(),
             thumbs: thumbs::Thumbs::new(setup.later.clone(), setup.worn.clone()),
@@ -275,6 +283,7 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
         false
     })
     .new_tab_keys(Vec::new())
+    .switch_keys(switch_keys(app))
     .middle_click_opens(false)
     .reduced_motion(frame.cx.is_reduced_motion())
     .field_menu(false)
@@ -296,11 +305,59 @@ fn toggle(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
         }
         leave_location_edit(app, tx);
         app.palette.search = search::Snapshot::capture(app);
+        app.palette.contents_open = switchable(app) && shell::preferences(app).search_contents;
     }
-    let mode = search::mode(app.palette.search.roots(), app.browser.is_chooser_mode());
-    let polled = app.palette.state.toggle(mode);
+    let polled = app.palette.state.toggle(global_mode(app));
     route(app, polled, tx);
     Outcome::Ran
+}
+
+/// Whether Ctrl+K can search file contents: Settings allow it, and it isn't choosing files.
+fn switchable(app: &App) -> bool {
+    shell::preferences(app).content_search && !app.browser.is_chooser_mode()
+}
+
+/// Ctrl+K's mode for the scope it searches.
+fn global_mode(app: &App) -> PaletteMode {
+    if app.palette.contents_open {
+        return contents::mode();
+    }
+    let mut mode = search::mode(app.palette.search.roots(), app.browser.is_chooser_mode());
+    if switchable(app) {
+        mode.hints.push(contents::switch_hint(true));
+    }
+    mode
+}
+
+/// The keys that switch Ctrl+K between names and contents: the focus-next key, Tab.
+fn switch_keys(app: &App) -> Vec<rune::Chord> {
+    if !switchable(app) || jump::is_open(app) {
+        return Vec::new();
+    }
+    Shown::Command(FOCUS_NEXT)
+        .bindings(Map::active())
+        .into_iter()
+        .filter_map(crate::shortcuts::binding_chord)
+        .collect()
+}
+
+/// Tab in Ctrl+K: search the other scope for the same text, and open in it next time.
+fn switch(app: &mut App, tx: &mut Tx) {
+    if !switchable(app) || jump::is_open(app) || !app.palette.state.is_open() {
+        return;
+    }
+    let to_contents = !app.palette.contents_open;
+    if to_contents {
+        app.palette.session.cancel();
+        app.palette.found.clear();
+        thumbs::clear(app);
+    } else {
+        contents::stop(app);
+    }
+    app.palette.contents_open = to_contents;
+    shell::saved(app).change(|p| p.search_contents = to_contents);
+    let polled = app.palette.state.switch_mode(global_mode(app));
+    route(app, polled, tx);
 }
 
 fn toggle_jump(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
@@ -375,7 +432,11 @@ fn route(app: &mut App, polled: Polled, tx: &mut Tx) {
 fn heard(app: &mut App, intent: PaletteIntent, tx: &mut Tx) {
     match intent {
         PaletteIntent::Query(query) if jump::is_open(app) => jump::asked(app, &query, tx),
+        PaletteIntent::Query(query) if app.palette.contents_open => {
+            contents::asked(app, query.generation, &query.text, tx);
+        }
         PaletteIntent::Query(query) => search::asked(app, &query),
+        PaletteIntent::Switch => switch(app, tx),
         PaletteIntent::Open { id, .. } => act::open(app, &id, tx),
         PaletteIntent::Reveal { id } => act::reveal(app, &id, tx),
         PaletteIntent::ResultMenu { id, at } => menu::open(app, &id, at),
@@ -388,6 +449,7 @@ fn heard(app: &mut App, intent: PaletteIntent, tx: &mut Tx) {
 fn closed(app: &mut App, by: By) {
     app.palette.session.cancel();
     app.palette.found.clear();
+    contents::stop(app);
     app.palette.menu.close();
     thumbs::clear(app);
     if matches!(by, By::Open | By::Reveal) {

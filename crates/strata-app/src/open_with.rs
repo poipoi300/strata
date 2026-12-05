@@ -15,12 +15,12 @@ use std::{cell::Cell, rc::Rc};
 
 use gio::prelude::*;
 use rune::{KeyEvent, Tx};
-use strata_core::i18n::tr;
+use strata_core::{i18n::tr, model::Location};
 use strata_desktop::keys::{
     KeyPress, Map, Modifiers,
     bindings::{BACKSPACE, DOWN, ENTER, ESCAPE_ANY, OPEN_WITH, UP},
 };
-use strata_fs::app::BrowserEvent;
+use strata_fs::{app::BrowserEvent, services::content_search::ContentPlace};
 
 use crate::{
     App,
@@ -67,6 +67,18 @@ pub(crate) struct OpenWith {
     menu_selection: Option<menu::MenuSelection>,
     folder_selection: Option<menu::FolderSelection>,
     target_generation: Rc<Cell<u64>>,
+    /// Where the next open of a file starts: a content-search hit's page or time ([`arm`]).
+    armed: Option<(Location, ContentPlace)>,
+}
+
+/// Opens `location`, when next opened, at `place` in it.
+pub(crate) fn arm(app: &mut App, location: Location, place: Option<ContentPlace>) {
+    app.open_with.armed = place.map(|place| (location, place));
+}
+
+fn take_armed(app: &mut App, location: &Location) -> Option<ContentPlace> {
+    let (armed, place) = app.open_with.armed.take()?;
+    (armed == *location).then_some(place)
 }
 
 impl OpenWith {
@@ -108,6 +120,7 @@ impl Part for OpenWith {
             menu_selection: None,
             folder_selection: None,
             target_generation: Rc::new(Cell::new(0)),
+            armed: None,
         }
     }
 
@@ -125,7 +138,8 @@ impl Part for OpenWith {
                 let location = location.clone();
                 heard.then(move |app: &mut App, tx: &mut Tx| {
                     let position = preview::prepare_handoff(app, &location, tx);
-                    launch::open_location_at(app, &location, position);
+                    let at = take_armed(app, &location).or(position.map(ContentPlace::Time));
+                    launch::open_location_at(app, &location, at);
                     shell::settle(app, tx);
                     true
                 });

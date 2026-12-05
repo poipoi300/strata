@@ -2,10 +2,15 @@
 
 use rune::Tx;
 use strata_core::model::Location;
+use strata_fs::services::content_search::ContentHit;
 
 use crate::{App, filter, preview, shell};
 
 pub(super) fn open(app: &mut App, id: &str, tx: &mut Tx) {
+    if let Some(hit) = app.palette.contents.hits.get(id).cloned() {
+        open_hit(app, hit, tx);
+        return;
+    }
     let Some(found) = app.palette.found.get(id).cloned() else {
         return;
     };
@@ -23,14 +28,37 @@ pub(super) fn open(app: &mut App, id: &str, tx: &mut Tx) {
         if shell::preferences(app).search_open_files_directly {
             app.browser.open_location(location.clone());
         } else {
-            preview::show_search_file(app, &found.path, found.name, tx);
+            preview::show_search_file(app, &found.path, found.name, None, tx);
         }
         reveal_location(app, location, tx);
     }
     shell::settle(app, tx);
 }
 
+/// A content-search hit: shown, or opened outside, at the page or time that matched.
+fn open_hit(app: &mut App, hit: ContentHit, tx: &mut Tx) {
+    let location = Location::local(hit.path.clone());
+    shell::publish(app);
+    if shell::preferences(app).search_open_files_directly {
+        crate::open_with::arm(app, location.clone(), hit.place);
+        app.browser.open_location(location.clone());
+    } else {
+        let name = location.display_name();
+        preview::show_search_file(app, &hit.path, name, hit.place, tx);
+    }
+    reveal_location(app, location, tx);
+    shell::settle(app, tx);
+}
+
 pub(super) fn reveal(app: &mut App, id: &str, tx: &mut Tx) {
+    if let Some(hit) = app.palette.contents.hits.get(id) {
+        let location = Location::local(hit.path.clone());
+        shell::publish(app);
+        preview::clear_search_target(app, tx);
+        reveal_location(app, location, tx);
+        shell::settle(app, tx);
+        return;
+    }
     let Some(found) = app.palette.found.get(id).cloned() else {
         return;
     };

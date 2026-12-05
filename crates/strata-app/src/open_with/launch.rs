@@ -11,7 +11,7 @@ use strata_core::{
 use strata_fs::{
     adapters::{CONTENT_TYPE_ATTRIBUTES, content_type_of, gio_file_for_location},
     child_environment::restore_launch_context,
-    services::{WebLink, has_link_extension},
+    services::{WebLink, content_search::ContentPlace, has_link_extension},
 };
 
 use super::{
@@ -39,7 +39,7 @@ pub(super) struct LaunchBatch<'a> {
 struct OpenRequest {
     file: gio::File,
     location: Location,
-    position: Option<Duration>,
+    at: Option<ContentPlace>,
     context: gio::AppLaunchContext,
 }
 
@@ -49,8 +49,9 @@ pub(super) fn launch_context() -> gio::AppLaunchContext {
     context
 }
 
-/// Opens `location` at optional media playback `position`, matching `desktop::open_location_at`.
-pub(crate) fn open_location_at(app: &mut App, location: &Location, position: Option<Duration>) {
+/// Opens `location` at an optional media time or document page, matching
+/// `desktop::open_location_at`.
+pub(crate) fn open_location_at(app: &mut App, location: &Location, at: Option<ContentPlace>) {
     if clipboard::paths::is_trash(location) {
         error_dialog::show(
             app,
@@ -71,7 +72,7 @@ pub(crate) fn open_location_at(app: &mut App, location: &Location, position: Opt
     let request = OpenRequest {
         file: gio_file_for_location(location),
         location: location.clone(),
-        position,
+        at,
         context: launch_context(),
     };
     let later = app.open_with.later.clone();
@@ -88,7 +89,7 @@ async fn open_resolved_file(request: OpenRequest, later: Later<App>) {
     let OpenRequest {
         file,
         location,
-        position,
+        at,
         context,
     } = request;
     if let Some(link) = read_web_link(&file).await {
@@ -103,7 +104,7 @@ async fn open_resolved_file(request: OpenRequest, later: Later<App>) {
             app: Some(default),
             ..
         }) => {
-            let result = launch_at(&default, (&file, &content_type), position, Some(&context));
+            let result = launch_at(&default, (&file, &content_type), at, Some(&context));
             report_later(&later, location, result);
         }
         Ok(DefaultApplication {
@@ -271,7 +272,7 @@ pub(super) fn launch(
 pub(super) fn launch_at(
     app: &gio::AppInfo,
     (file, content_type): (&gio::File, &str),
-    position: Option<Duration>,
+    at: Option<ContentPlace>,
     context: Option<&impl IsA<gio::AppLaunchContext>>,
 ) -> Result<(), glib::Error> {
     let files = std::slice::from_ref(file);
@@ -280,7 +281,7 @@ pub(super) fn launch_at(
         files,
         content_types: &content_types,
     };
-    if let Some(timed) = timed_launcher(app, position)
+    if let Some(timed) = timed_launcher(app, at)
         && launch_with_recent_registration(app, &timed, batch, context).is_ok()
     {
         return Ok(());
@@ -288,10 +289,10 @@ pub(super) fn launch_at(
     launch(app, batch, context)
 }
 
-fn timed_launcher(app: &gio::AppInfo, position: Option<Duration>) -> Option<gio::AppInfo> {
-    let position = position?;
+fn timed_launcher(app: &gio::AppInfo, at: Option<ContentPlace>) -> Option<gio::AppInfo> {
+    let at = at?;
     let exec = app.commandline()?;
-    let command_line = command_line_at(&exec.to_string_lossy(), position.as_secs_f64())?;
+    let command_line = command_line_at(&exec.to_string_lossy(), at)?;
     let mut flags = if app.supports_uris() {
         gio::AppInfoCreateFlags::SUPPORTS_URIS
     } else {
@@ -348,8 +349,16 @@ fn flatpak_player_name(tokens: &[String]) -> Option<String> {
         .cloned()
 }
 
-fn start_arguments(player: &str, seconds: f64) -> Option<Vec<String>> {
-    let seconds = format!("{seconds:.3}");
+fn start_arguments(program: &str, at: ContentPlace) -> Option<Vec<String>> {
+    match at {
+        ContentPlace::Time(time) => time_arguments(program, time),
+        ContentPlace::Page(page) if page > 0 => page_arguments(program, page),
+        ContentPlace::Page(_) => None,
+    }
+}
+
+fn time_arguments(player: &str, time: Duration) -> Option<Vec<String>> {
+    let seconds = format!("{:.3}", time.as_secs_f64());
     Some(match player {
         "mpv" | "io.mpv.Mpv" => vec![format!("--start={seconds}")],
         "vlc" | "cvlc" | "qvlc" | "nvlc" | "org.videolan.VLC" => {
@@ -363,13 +372,27 @@ fn start_arguments(player: &str, seconds: f64) -> Option<Vec<String>> {
     })
 }
 
-pub(super) fn command_line_at(exec: &str, seconds: f64) -> Option<String> {
+/// The options that open a document viewer on 1-based `page`.
+fn page_arguments(viewer: &str, page: u32) -> Option<Vec<String>> {
+    let page = page.to_string();
+    Some(match viewer {
+        "evince" | "org.gnome.Evince" | "papers" | "org.gnome.Papers" | "atril"
+        | "org.mate.Atril" => vec![format!("--page-index={page}")],
+        "zathura" | "org.pwmt.zathura" => vec![format!("--page={page}")],
+        "okular" | "org.kde.okular" => vec!["-p".to_owned(), page],
+        "sioyek" | "com.github.ahrm.sioyek" => vec!["--page".to_owned(), page],
+        "llpp" => vec!["-page".to_owned(), page],
+        _ => return None,
+    })
+}
+
+pub(super) fn command_line_at(exec: &str, at: ContentPlace) -> Option<String> {
     let mut tokens: Vec<String> = glib::shell_parse_argv(exec)
         .ok()?
         .into_iter()
         .map(|token| token.to_string_lossy().into_owned())
         .collect();
-    let arguments = start_arguments(&player_name(&tokens)?, seconds)?;
+    let arguments = start_arguments(&player_name(&tokens)?, at)?;
     let insert_at = tokens
         .iter()
         .enumerate()

@@ -16,6 +16,7 @@ use gio::prelude::*;
 use rune::{Key, KeyEvent, Mods};
 use strata_components::contract::{EntryId, Rect};
 use strata_core::model::Location;
+use strata_fs::services::content_search::ContentPlace;
 
 use super::{
     launch::command_line_at,
@@ -184,17 +185,37 @@ fn recent_history_and_timed_player_command_lines() {
             && parse_state("not = [valid").is_err()
     );
 
-    for (exec, secs, exp) in [
-        ("mpv -- %U", 12.5, Some("mpv --start=12.500 -- %U")),
-        ("vlc %f", 3.0, Some("vlc --start-time=3.000 %f")),
+    let time = |secs: f64| ContentPlace::Time(std::time::Duration::from_secs_f64(secs));
+    for (exec, at, exp) in [
+        ("mpv -- %U", time(12.5), Some("mpv --start=12.500 -- %U")),
+        ("vlc %f", time(3.0), Some("vlc --start-time=3.000 %f")),
         (
             "env LC_ALL=C flatpak run io.mpv.Mpv @@u %U @@",
-            7.25,
+            time(7.25),
             Some("env LC_ALL=C flatpak run io.mpv.Mpv --start=7.250 @@u %U @@"),
         ),
-        ("gedit %U", 5.0, None),
+        ("gedit %U", time(5.0), None),
+        (
+            "evince %U",
+            ContentPlace::Page(4),
+            Some("evince --page-index=4 %U"),
+        ),
+        ("okular %U", ContentPlace::Page(12), Some("okular -p 12 %U")),
+        (
+            "zathura %U",
+            ContentPlace::Page(2),
+            Some("zathura --page=2 %U"),
+        ),
+        (
+            "flatpak run --branch=stable org.gnome.Papers @@u %U @@",
+            ContentPlace::Page(9),
+            Some("flatpak run --branch=stable org.gnome.Papers --page-index=9 @@u %U @@"),
+        ),
+        ("okular %U", ContentPlace::Page(0), None),
+        ("mpv -- %U", ContentPlace::Page(3), None),
+        ("okular %U", time(1.0), None),
     ] {
-        assert_eq!(command_line_at(exec, secs).as_deref(), exp);
+        assert_eq!(command_line_at(exec, at).as_deref(), exp, "{exec}");
     }
 }
 

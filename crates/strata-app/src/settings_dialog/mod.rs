@@ -37,6 +37,7 @@ use crate::{
 
 mod actions;
 mod appearance_page;
+mod content_search;
 mod controls;
 mod desktop_integration;
 mod diagnostics;
@@ -251,6 +252,7 @@ pub(crate) struct SettingsDialog {
     integrations: integrations::IntegrationsState,
     diagnostics: diagnostics::DiagnosticsState,
     desktop_integration: desktop_integration::DesktopIntegrationState,
+    content_search: content_search::ContentSearchState,
     stacked_shield: ClosingShield,
     #[cfg(test)]
     folder_picker: Option<folder_picker::FolderPickerOverride>,
@@ -351,7 +353,8 @@ impl SettingsDialog {
             keyboard: keyboard::KeyboardState::default(),
             integrations: integrations::IntegrationsState::new(later.clone()),
             diagnostics: diagnostics::DiagnosticsState::new(later.clone()),
-            desktop_integration: desktop_integration::DesktopIntegrationState::new(later),
+            desktop_integration: desktop_integration::DesktopIntegrationState::new(later.clone()),
+            content_search: content_search::ContentSearchState::new(later),
             stacked_shield: ClosingShield::new(STACKED_CLOSING_SHIELD_KEY),
             #[cfg(test)]
             folder_picker: None,
@@ -535,6 +538,7 @@ pub(crate) fn open_settings_tx(app: &mut App, tx: &mut Tx) {
         state.integrations.mark_needs_scan();
     }
     desktop_integration::on_open(app);
+    content_search::on_open(app);
     if on_integrations {
         integrations::ensure_scanned(app);
     }

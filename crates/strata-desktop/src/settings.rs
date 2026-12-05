@@ -165,6 +165,12 @@ pub struct Preferences {
     pub video_preview_backend: String,
     #[serde(default)]
     pub search_open_files_directly: bool,
+    /// Ctrl+K's Contents mode through the optional `media-index` daemon: Tab switches to it.
+    #[serde(default = "default_enabled")]
+    pub content_search: bool,
+    /// Whether Ctrl+K last searched file contents rather than names, to open that way again.
+    #[serde(default)]
+    pub search_contents: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub search_exclusions: Vec<String>,
     #[serde(default = "default_search_time_limit")]

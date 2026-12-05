@@ -194,6 +194,9 @@ pub(super) fn ready(app: &mut App, arrived: Arrived, tx: &mut Tx) -> Viewer {
     };
     let now = tx.clock();
     let mut stream = open_stream(media, inlet, &opening, now);
+    if let Some(at) = super::jump::take_time(app, &entry.location) {
+        stream.start_at(u64::try_from(at.as_micros()).unwrap_or(u64::MAX));
+    }
     let suspended = app.preview.drawer.is_suspended();
     if suspended {
         stream.suspend(now);
@@ -1005,7 +1008,8 @@ fn hand_off(app: &mut App, at: Option<Duration>, tx: &mut Tx) -> bool {
         media.family == Some(Family::Video) && media.stream.as_ref().is_some_and(Stream::has_video);
     let prepared = super::prepare_handoff(app, &location, tx);
     let position = at.filter(|_| has_video).or(prepared);
-    crate::open_with::open_location_at(app, &location, position);
+    let place = position.map(strata_fs::services::content_search::ContentPlace::Time);
+    crate::open_with::open_location_at(app, &location, place);
     tx.wake_after(Duration::ZERO);
     true
 }

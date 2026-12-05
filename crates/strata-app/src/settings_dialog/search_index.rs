@@ -172,6 +172,13 @@ const TARGETS: &[TargetDef] = &[
         "launch files quick preview",
     ),
     row!(
+        "content-search",
+        "general",
+        "search",
+        "Search file contents",
+        "media-index contents inside text pages pdf audio video passages semantic",
+    ),
+    row!(
         "search-time-limit",
         "general",
         "search",

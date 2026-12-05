@@ -540,3 +540,154 @@ fn search_palette_thumbnails_preferences_scroll_cancellation_and_worn_race() {
         },
     );
 }
+
+/// A stand-in `media-index` on `socket`: status says idle, an exact search finds one PDF page,
+/// and a hybrid search adds an audio passage.
+struct FakeIndex {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeIndex {
+    fn serve(socket: &std::path::Path, pdf: std::path::PathBuf, audio: std::path::PathBuf) -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::Ordering;
+
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let page = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.9,
+                    "page": 4, "snippet": "the <mark>quarterly</mark> figures"});
+                let passage = serde_json::json!({"path": audio, "kind": "audio", "score": 0.7,
+                    "time_range": [85.0, 115.0], "snippet": "about the <mark>quarterly</mark> call"});
+                let hits = match request["mode"].as_str() {
+                    Some("hybrid") => vec![page, passage],
+                    _ => vec![page],
+                };
+                let reply = serde_json::json!({"protocol_version": 1, "ok": true,
+                    "indexing": {"state": "idle", "indexed_files": 2}, "hits": hits});
+                let _ = writeln!(stream, "{reply}");
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for FakeIndex {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn contents_open(h: &Offscreen) -> bool {
+    h.app().palette.contents_open
+}
+
+#[test]
+fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
+    use strata_fs::services::content_search::ContentPlace;
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place",
+        |mut h| {
+            let folder = ready(&mut h);
+            let (pdf, audio) = (
+                folder.path().join("report.pdf"),
+                folder.path().join("call.mp3"),
+            );
+            for file in [&pdf, &audio] {
+                std::fs::write(file, b"x").unwrap();
+            }
+            let sockets = tempfile::tempdir().unwrap();
+            let socket = sockets.path().join("index.sock");
+            let _daemon = FakeIndex::serve(&socket, pdf.clone(), audio.clone());
+            let served = socket.clone();
+            h.runtime()
+                .update(move |a, _| a.palette.contents.use_socket(served));
+
+            // 1. Without content search, Tab leaves Ctrl+K searching names.
+            h.runtime()
+                .update(|a, _| shell::saved(a).change(|s| s.content_search = false));
+            open_k(&mut h);
+            type_q(&mut h, "quarterly");
+            press(&mut h, Key::Tab, Mods::default());
+            assert!(!contents_open(&h));
+            close_k(&mut h);
+
+            // 2. With it, Tab switches the typed query to contents and remembers the choice;
+            // exact hits show first, then the hybrid answer replaces them.
+            h.runtime()
+                .update(|a, _| shell::saved(a).change(|s| s.content_search = true));
+            open_k(&mut h);
+            type_q(&mut h, "quarterly");
+            press(&mut h, Key::Tab, Mods::default());
+            assert!(contents_open(&h) && shell::preferences(h.app()).search_contents);
+            assert_eq!(focused(&mut h).as_deref(), Some("palette-field"));
+            settle(&mut h, Some(2));
+            let items = h.app().palette.state.items().to_vec();
+            let badges: Vec<_> = items.iter().map(|i| i.badge.clone()).collect();
+            assert_eq!(
+                badges,
+                [
+                    Some(super::contents::badge(ContentPlace::Page(4))),
+                    Some("1:25".to_owned())
+                ]
+            );
+            let first = &items[0];
+            assert_eq!(first.label, "report.pdf");
+            assert_eq!(&first.detail[first.detail_matched[0].clone()], "quarterly");
+            close_k(&mut h);
+
+            // 3. Ctrl+K opens in Contents again; Enter shows the hit and reveals its file.
+            open_k(&mut h);
+            assert!(contents_open(&h));
+            type_q(&mut h, "quarterly");
+            settle(&mut h, Some(2));
+            press(&mut h, Key::Enter, Mods::default());
+            assert!(h.run_until(PATIENCE, |h| !h.app().palette.state.is_open()
+                && view::browser_holds(h).0 == ["report.pdf"]));
+
+            // 4. Tab back to names, which Ctrl+K then keeps.
+            open_k(&mut h);
+            press(&mut h, Key::Tab, Mods::default());
+            assert!(!contents_open(&h) && !shell::preferences(h.app()).search_contents);
+            close_k(&mut h);
+
+            // 5. With no daemon, Contents mode says so.
+            let absent = sockets.path().join("absent.sock");
+            h.runtime()
+                .update(move |a, _| a.palette.contents.use_socket(absent));
+            open_k(&mut h);
+            press(&mut h, Key::Tab, Mods::default());
+            type_q(&mut h, "quarterly");
+            let offline = tr("media-index is not running.\nStart it to search inside files.");
+            assert!(h.run_until(PATIENCE, |h| {
+                h.app().palette.state.phase()
+                    == Some(strata_components::search_palette::Phase::Error(
+                        offline.clone(),
+                    ))
+            }));
+        },
+    );
+}

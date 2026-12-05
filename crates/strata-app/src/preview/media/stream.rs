@@ -249,6 +249,8 @@ pub(super) struct Stream {
     start_percent: u32,
     /// A position saved when this file was left partway, until the header takes it.
     restore: Option<u64>,
+    /// A position chosen before opening (a content-search hit), until the header takes it.
+    chosen: Option<u64>,
     start_requested: bool,
     error: Option<StreamError>,
     now: f64,
@@ -300,10 +302,18 @@ impl Stream {
             looped: false,
             start_percent: if previewed { 0 } else { start_percent },
             restore,
+            chosen: None,
             start_requested: start_percent > 0,
             error: None,
             now,
         }
+    }
+
+    /// Opens at `position_us`, audio or video, instead of where it was left or the configured start.
+    pub(super) fn start_at(&mut self, position_us: u64) {
+        self.chosen = Some(position_us);
+        self.restore = None;
+        self.start_percent = 0;
     }
 
     /// Plays from the start again at the end, as a GIF does.
@@ -849,6 +859,18 @@ impl Stream {
         self.header = Some(header);
         let known = header.duration_us != media::MAX_DURATION_US;
         let video = header.width > 0;
+        if let Some(chosen) = self
+            .chosen
+            .take()
+            .filter(|&chosen| chosen > 0 && (!known || chosen < header.duration_us))
+        {
+            tracing::debug!(
+                position_us = chosen,
+                "opening media preview at a chosen time"
+            );
+            self.restart_at(chosen);
+            return;
+        }
         if let Some(saved) = self
             .restore
             .take()

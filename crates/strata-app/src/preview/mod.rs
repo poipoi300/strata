@@ -13,6 +13,7 @@ use strata_core::{
 };
 use strata_fs::services::{
     PreviewContent,
+    content_search::ContentPlace,
     file_activity::{self, Notice},
 };
 
@@ -20,6 +21,7 @@ mod archive;
 mod document;
 mod follow;
 mod image;
+mod jump;
 mod keys;
 mod labels;
 mod layout;
@@ -95,6 +97,8 @@ pub(crate) struct Preview {
     outgoing_audio_art: Option<strata_components::media_player::Art>,
     /// A file opened externally, held from autoplaying until played by hand or replaced.
     handed_off: Option<Location>,
+    /// Where a content-search hit's preview opens ([`jump`]).
+    jump: Option<(Location, ContentPlace)>,
     dates: crate::list::dates::Dates,
 }
 
@@ -463,6 +467,7 @@ impl Part for Preview {
             stepped: None,
             outgoing_audio_art: None,
             handed_off: None,
+            jump: None,
             dates: crate::list::dates::Dates::default(),
         }
     }
@@ -542,6 +547,7 @@ impl Part for Preview {
         app.preview.raw.clear();
         app.preview.media_checks.stop();
         app.preview.stepped = None;
+        app.preview.jump = None;
         app.preview.outgoing_audio_art = None;
         app.preview.viewer.stop();
         app.preview.viewer = Viewer::Empty;
@@ -1315,8 +1321,16 @@ pub(crate) fn clear_search_target(app: &mut App, tx: &mut Tx) {
     session::clear_target(app, tx);
 }
 
-/// Opens the preview drawer for a file chosen in the search palette when `search_open_files_directly` is off.
-pub(crate) fn show_search_file(app: &mut App, path: &Path, name: String, tx: &mut Tx) {
+/// Opens the preview drawer for a file chosen in the search palette when `search_open_files_directly` is off,
+/// at `place` in it for a content-search hit.
+pub(crate) fn show_search_file(
+    app: &mut App,
+    path: &Path,
+    name: String,
+    place: Option<ContentPlace>,
+    tx: &mut Tx,
+) {
+    jump::arm(app, Location::local(path.to_path_buf()), place);
     let native_name = path.file_name().unwrap_or_default().to_os_string();
     let entry = FileEntry {
         location: Location::local(path.to_path_buf()),
