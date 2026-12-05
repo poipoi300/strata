@@ -50,6 +50,7 @@ struct Host {
     field_menu: bool,
     return_focus: Option<&'static str>,
     show_view: bool,
+    switch: Vec<rune::Chord>,
     heard: Vec<PaletteIntent>,
 }
 impl Host {
@@ -62,6 +63,7 @@ impl Host {
             field_menu: true,
             return_focus: None,
             show_view: false,
+            switch: Vec::new(),
             heard: Vec::new(),
         }
     }
@@ -73,6 +75,7 @@ fn host_view(h: &Host, _: &mut Cx<Host>) -> El {
         .middle_click_opens(h.middle_click)
         .field_menu(h.field_menu)
         .reduced_motion(true)
+        .switch_keys(h.switch.clone())
         .on_intent(|h: &mut Host, intent, _| h.heard.push(intent));
     if let Some(t) = h.return_focus {
         p = p.return_focus_on_open(t);
@@ -479,4 +482,59 @@ fn field_menu_and_context_menu_keys_keep_result_row_right_click_separate() {
                 && rt.popup_menu().is_none()
         );
     }
+}
+
+#[test]
+fn switch_keys_ask_the_host_and_switching_modes_keeps_the_query() {
+    for bound in [false, true] {
+        let (palette, g) = typed("re");
+        let mut h = Host::new(palette);
+        if bound {
+            h.switch = vec![rune::Chord::parse("tab").expect("a chord")];
+        }
+        let mut rt = Runtime::new(h, host_view, (960.0, 640.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.key(KeyEvent::from(Key::Tab));
+        rt.frame(1.0 / 60.0);
+        let switched = rt.state.heard.contains(&PaletteIntent::Switch);
+        assert_eq!((switched, rt.state.palette.is_open()), (bound, true));
+
+        let mut contents = search();
+        contents.title = "Search file contents".to_owned();
+        let asked = query(&rt.state.palette.switch_mode(contents));
+        assert_eq!(asked.text, "re");
+        assert!(asked.generation > g);
+        assert_eq!(
+            rt.state.palette.mode().map(|m| m.title.as_str()),
+            Some("Search file contents")
+        );
+    }
+    let mut closed = PaletteState::new();
+    assert_eq!(closed.switch_mode(search()), Polled::default());
+}
+
+#[test]
+fn badged_rows_keep_their_accessible_name() {
+    let (mut palette, g) = typed("fox");
+    let hit = PaletteItem::new("/home/u/a.pdf", "a.pdf", "the quick fox")
+        .detail_matched(std::iter::once(10..13))
+        .badge("p. 4")
+        .access("/home/u/a.pdf");
+    let _ = palette.deliver(
+        Answer::new(g, vec![hit, PaletteItem::new("b", "b", "/home/u/b")]).done(),
+        &mut Tx::default(),
+    );
+    let mut rt = Runtime::new(
+        Host::new(palette),
+        host_view,
+        (960.0, 640.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (_, badged, _, _) = find_a11y(&rt, &option_key("p", 0));
+    let (_, plain, _, _) = find_a11y(&rt, &option_key("p", 1));
+    assert_eq!(
+        (badged.as_deref(), plain.as_deref()),
+        (Some("/home/u/a.pdf"), Some("/home/u/b"))
+    );
 }

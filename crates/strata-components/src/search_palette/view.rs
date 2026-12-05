@@ -46,13 +46,21 @@ pub(super) fn route<S>(emit: &Emit<S>, s: &mut S, polled: Polled, tx: &mut Tx) {
     }
 }
 
+/// The chords the field answers beyond typing and moving.
+#[derive(Clone)]
+pub(super) struct FieldKeys {
+    pub new_tab: Rc<[Chord]>,
+    pub reveal: Rc<[Chord]>,
+    /// [`SearchPalette::switch_keys`].
+    pub switch: Rc<[Chord]>,
+}
+
 /// What the parts share.
 pub(super) struct Ctx<S> {
     pub key: String,
     pub access: fn(&mut S) -> &mut PaletteState,
     pub emit: Emit<S>,
-    pub new_tab: Rc<[Chord]>,
-    pub reveal: Rc<[Chord]>,
+    pub keys: FieldKeys,
     /// Whether a middle click opens a result ([`SearchPalette::middle_click_opens`]).
     pub middle_opens: bool,
     /// Whether secondary presses on the field emit [`PaletteIntent::FieldMenu`].
@@ -65,6 +73,7 @@ pub struct SearchPalette<S> {
     access: fn(&mut S) -> &mut PaletteState,
     new_tab: Vec<Chord>,
     reveal: Vec<Chord>,
+    switch: Vec<Chord>,
     thumbs: Option<Thumbs<S>>,
     on_visible: Option<Visible<S>>,
     return_focus_on_open: Option<String>,
@@ -86,6 +95,7 @@ impl<S: 'static> SearchPalette<S> {
             access,
             new_tab: vec![Chord::parse("mod+enter").expect("a chord")],
             reveal: vec![Chord::parse("alt+enter").expect("a chord")],
+            switch: Vec::new(),
             thumbs: None,
             on_visible: None,
             return_focus_on_open: None,
@@ -103,6 +113,13 @@ impl<S: 'static> SearchPalette<S> {
 
     pub fn reveal_keys(mut self, chords: Vec<Chord>) -> Self {
         self.reveal = chords;
+        self
+    }
+
+    /// Chords that emit [`PaletteIntent::Switch`] from the field instead of moving focus.
+    /// None by default.
+    pub fn switch_keys(mut self, chords: Vec<Chord>) -> Self {
+        self.switch = chords;
         self
     }
 
@@ -161,8 +178,11 @@ impl<S: 'static> SearchPalette<S> {
             key: self.key.clone(),
             access: self.access,
             emit: self.emit.clone(),
-            new_tab: self.new_tab.into(),
-            reveal: self.reveal.into(),
+            keys: FieldKeys {
+                new_tab: self.new_tab.into(),
+                reveal: self.reveal.into(),
+                switch: self.switch.into(),
+            },
             middle_opens: self.middle_opens,
             field_menu: self.field_menu,
         };
@@ -521,6 +541,21 @@ fn row_content<S>(
         .color(k.c.text_base)
         .truncate(true)
         .build(k);
+    let name = match &item.badge {
+        Some(badge) => row()
+            .w_full()
+            .min_w(0.0)
+            .gap(look.space.sm)
+            .items_center()
+            .child(name.shrink().min_w(0.0))
+            .child(
+                text(badge.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_accent)
+                    .a11y_hidden(),
+            ),
+        None => name,
+    };
     let path_color = if active {
         k.c.text_muted
     } else {
@@ -584,7 +619,7 @@ fn result_row<S: 'static>(
     col()
         .role("option")
         // Strata names a row by its full path.
-        .label(item.detail.clone())
+        .label(item.access.clone().unwrap_or_else(|| item.detail.clone()))
         .focus_selected(active)
         .w_full()
         .h(look.row.palette)
@@ -682,6 +717,8 @@ fn hash_item(item: &PaletteItem, h: &mut impl Hasher) {
         .map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits))
         .hash(h);
     item.thumb.hash(h);
+    item.badge.hash(h);
+    item.access.hash(h);
 }
 
 /// Everything in the look a row reads, as a memo version.

@@ -148,6 +148,19 @@ impl PaletteState {
         out
     }
 
+    /// Swaps the open palette's mode, keeping the field's text, and asks for it again.
+    pub fn switch_mode(&mut self, mode: PaletteMode) -> Polled {
+        if !self.is_open() {
+            return Polled::default();
+        }
+        self.model.reset();
+        let query = self.model.request(&self.edit.text, &mode);
+        self.mode = Some(mode);
+        let mut out = Polled::changed();
+        out.push(PaletteIntent::Query(query));
+        out
+    }
+
     pub fn toggle(&mut self, mode: PaletteMode) -> Polled {
         if self.is_open() {
             self.close_by(By::Toggle)

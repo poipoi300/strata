@@ -27,6 +27,10 @@ pub struct PaletteItem {
     /// A custom colour worn over the default icon colour.
     pub color: Option<Color>,
     pub thumb: Option<ThumbKey>,
+    /// Short words at the end of the first line, such as where in the file the result lies.
+    pub badge: Option<String>,
+    /// The row's accessible name when it isn't `detail`.
+    pub access: Option<String>,
 }
 
 impl PaletteItem {
@@ -43,6 +47,8 @@ impl PaletteItem {
             glyph: None,
             color: None,
             thumb: None,
+            badge: None,
+            access: None,
         }
     }
 
@@ -97,6 +103,18 @@ impl PaletteItem {
     /// The same result with thumbnail key `key`.
     pub fn thumb(mut self, key: ThumbKey) -> Self {
         self.thumb = Some(key);
+        self
+    }
+
+    /// The same result with `badge` after its label.
+    pub fn badge(mut self, badge: impl Into<String>) -> Self {
+        self.badge = Some(badge.into());
+        self
+    }
+
+    /// The same result named `name` to assistive technology instead of by its detail.
+    pub fn access(mut self, name: impl Into<String>) -> Self {
+        self.access = Some(name.into());
         self
     }
 }

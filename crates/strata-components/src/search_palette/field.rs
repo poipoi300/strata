@@ -6,7 +6,7 @@ use strata_kit::look::Look;
 use super::intent::PaletteIntent;
 use super::mode::PaletteMode;
 use super::state::{PaletteState, Polled};
-use super::view::{Ctx, route};
+use super::view::{Ctx, FieldKeys, route};
 use crate::contract::Point;
 
 pub(super) fn field<S: 'static>(
@@ -43,8 +43,7 @@ pub(super) fn field<S: 'static>(
         return field;
     }
     let (change, keys) = (cx.emit.clone(), cx.emit.clone());
-    let new_tab = cx.new_tab.clone();
-    let reveal = cx.reveal.clone();
+    let chords = cx.keys.clone();
     let results = super::results_key(&cx.key);
     let key = cx.key.clone();
     let mut field = field
@@ -54,7 +53,7 @@ pub(super) fn field<S: 'static>(
             route(&change, s, polled, tx);
         })
         .on_input_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            let (polled, taken) = on_key(access(s), ev, tx, &new_tab, &reveal, &key, &results);
+            let (polled, taken) = on_key(access(s), ev, tx, &chords, &key, &results);
             route(&keys, s, polled, tx);
             taken
         });
@@ -82,8 +81,7 @@ pub(super) fn on_key(
     st: &mut PaletteState,
     ev: &KeyEvent,
     tx: &mut Tx,
-    new_tab: &[Chord],
-    reveal: &[Chord],
+    chords: &FieldKeys,
     key: &str,
     results: &str,
 ) -> (Polled, bool) {
@@ -98,15 +96,27 @@ pub(super) fn on_key(
         }
         return (st.escape(), true);
     }
+    if chords.switch.iter().any(|c| c.matches_tx(ev, tx)) {
+        if tx.key_repeat() {
+            return (Polled::default(), true);
+        }
+        let polled = Polled {
+            changed: true,
+            intents: vec![PaletteIntent::Switch],
+        };
+        return (polled, true);
+    }
     // Strata matches Alt+Enter with Hyper or Meta held too; Rune reports those as Super.
-    if reveal
+    if chords
+        .reveal
         .iter()
         .any(|c| matches_with(c, ChordMod::Super, ev, tx))
     {
         return (st.reveal_highlighted(tx), true);
     }
     // Strata's open_in_new_tab ignores Shift.
-    if new_tab
+    if chords
+        .new_tab
         .iter()
         .any(|c| matches_with(c, ChordMod::Shift, ev, tx))
     {

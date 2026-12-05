@@ -50,6 +50,8 @@ pub enum PaletteIntent {
     FieldMenu {
         at: Point,
     },
+    /// A switch key ([`super::SearchPalette::switch_keys`]): the host swaps what it searches.
+    Switch,
     /// The palette closed. After `Open` or `Reveal` too.
     Closed {
         by: By,
