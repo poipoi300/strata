@@ -86,12 +86,19 @@ fn needs_no_scroll(r: [f32; 4], [px, py, pw, ph]: [f32; 4]) -> bool {
     let beside = r[0] + r[2] <= px || r[0] >= px + pw;
     beside || (r[1] >= py && r[1] + r[3] <= py + ph)
 }
+/// The scrolling page's bounds when `key` lies in it: an open menu's options lie over it
+/// instead, and scrolling the page would close their menu.
+fn scrolling_page(tree: &Value, key: &str) -> Option<[f32; 4]> {
+    let page = *view::all(tree, &|n| n["key"] == "settings-page").first()?;
+    view::all(page, &|n| n["key"] == key).first()?;
+    node_bounds(tree, "settings-page")
+}
 fn reveal_and_center(host: &mut Offscreen, key: &str) -> (f32, f32) {
     assert!(host.run_until(PATIENCE, |h| is_mounted(h, key)), "{key}");
     for _ in 0..24 {
         let tree = host.tree();
         let r = node_bounds(&tree, key).expect("node bounds");
-        let pane = node_bounds(&tree, "settings-page");
+        let pane = scrolling_page(&tree, key);
         if r[2] > 0.0 && r[3] > 0.0 && pane.is_none_or(|pane| needs_no_scroll(r, pane)) {
             return (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         }
