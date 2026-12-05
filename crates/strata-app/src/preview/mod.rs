@@ -1321,19 +1321,41 @@ pub(crate) fn clear_search_target(app: &mut App, tx: &mut Tx) {
     session::clear_target(app, tx);
 }
 
-/// Opens the preview drawer for a file chosen in the search palette when `search_open_files_directly` is off,
-/// at `place` in it for a content-search hit.
-pub(crate) fn show_search_file(
+/// Opens the preview drawer for a file chosen in the search palette when `search_open_files_directly` is off.
+pub(crate) fn show_search_file(app: &mut App, path: &Path, name: String, tx: &mut Tx) {
+    jump::forget(app);
+    let entry = search_entry(path, name);
+    session::show(app, entry, app.browser.active_depth(), tx);
+}
+
+/// Shows a content-search hit: its file loads again even when shown, opening it afresh as
+/// another file does, at `place`.
+pub(crate) fn show_search_hit(
     app: &mut App,
     path: &Path,
     name: String,
     place: Option<ContentPlace>,
     tx: &mut Tx,
 ) {
-    let native_name = path.file_name().unwrap_or_default().to_os_string();
-    let entry = FileEntry {
+    let entry = search_entry(path, name);
+    match place {
+        Some(place) => jump::arm(app, entry.location.clone(), place),
+        None => jump::forget(app),
+    }
+    let shown = app.preview.current.as_ref();
+    if shown.is_some_and(|current| current.location == entry.location) {
+        app.preview.drawer.reset_find();
+        app.preview.loader.cancel();
+        app.preview.viewer.stop();
+        app.preview.viewer = Viewer::Empty;
+    }
+    session::show(app, entry, app.browser.active_depth(), tx);
+}
+
+fn search_entry(path: &Path, name: String) -> FileEntry {
+    FileEntry {
         location: Location::local(path.to_path_buf()),
-        native_name,
+        native_name: path.file_name().unwrap_or_default().to_os_string(),
         thumbnail_path: None,
         display_name: name,
         kind: EntryKind::File,
@@ -1348,20 +1370,7 @@ pub(crate) fn show_search_file(
         duration_seconds: MetadataValue::Unknown,
         listable: MetadataValue::Unknown,
         recent_uri: None,
-    };
-    match place {
-        Some(place) => jump::arm(app, entry.location.clone(), place),
-        None => jump::forget(app),
     }
-    // A hit loads its file even when shown, opening it afresh as another file does.
-    let shown = app.preview.current.as_ref();
-    if shown.is_some_and(|current| current.location == entry.location) {
-        app.preview.drawer.reset_find();
-        app.preview.loader.cancel();
-        app.preview.viewer.stop();
-        app.preview.viewer = Viewer::Empty;
-    }
-    session::show(app, entry, app.browser.active_depth(), tx);
 }
 
 pub(crate) fn show_entry(app: &mut App, entry: FileEntry, depth: Option<usize>, tx: &mut Tx) {

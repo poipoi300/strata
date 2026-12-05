@@ -28,7 +28,7 @@ pub(super) fn open(app: &mut App, id: &str, tx: &mut Tx) {
         if shell::preferences(app).search_open_files_directly {
             app.browser.open_location(location.clone());
         } else {
-            preview::show_search_file(app, &found.path, found.name, None, tx);
+            preview::show_search_file(app, &found.path, found.name, tx);
         }
         reveal_location(app, location, tx);
     }
@@ -44,7 +44,7 @@ fn open_hit(app: &mut App, hit: ContentHit, tx: &mut Tx) {
         app.browser.open_location(location.clone());
     } else {
         let name = location.display_name();
-        preview::show_search_file(app, &hit.path, name, hit.place, tx);
+        preview::show_search_hit(app, &hit.path, name, hit.place, tx);
     }
     reveal_location(app, location, tx);
     shell::settle(app, tx);

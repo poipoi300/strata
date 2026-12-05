@@ -251,6 +251,8 @@ pub(super) struct Stream {
     restore: Option<u64>,
     /// A position chosen before opening (a content-search hit), until the header takes it.
     chosen: Option<u64>,
+    /// The chosen position the decoder restarted at, until its first frame.
+    reaching: Option<u64>,
     start_requested: bool,
     error: Option<StreamError>,
     now: f64,
@@ -303,6 +305,7 @@ impl Stream {
             start_percent: if previewed { 0 } else { start_percent },
             restore,
             chosen: None,
+            reaching: None,
             start_requested: start_percent > 0,
             error: None,
             now,
@@ -316,9 +319,9 @@ impl Stream {
         self.start_percent = 0;
     }
 
-    /// The time chosen with [`Self::start_at`] while the header has not taken it.
+    /// The time chosen with [`Self::start_at`] while no frame from there has shown.
     pub(super) fn chosen_start(&self) -> Option<Duration> {
-        self.chosen.map(Duration::from_micros)
+        self.chosen.or(self.reaching).map(Duration::from_micros)
     }
 
     /// Plays from the start again at the end, as a GIF does.
@@ -873,6 +876,7 @@ impl Stream {
                 position_us = chosen,
                 "opening media preview at a chosen time"
             );
+            self.reaching = Some(chosen);
             self.restart_at(chosen);
             return;
         }
@@ -989,6 +993,7 @@ impl Stream {
             return None;
         }
         self.first_frame = true;
+        self.reaching = None;
         self.seeking = false;
         self.starting = None;
         self.last_progress = Some(self.now);

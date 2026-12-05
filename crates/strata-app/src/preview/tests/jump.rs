@@ -35,7 +35,7 @@ fn hit(h: &mut Offscreen, p: &Recorded, path: &Path, page: Option<u32>) -> usize
     let asked = p.count();
     upd(h, move |a, tx| {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        crate::preview::show_search_file(a, &path, name, page.map(ContentPlace::Page), tx);
+        crate::preview::show_search_hit(a, &path, name, page.map(ContentPlace::Page), tx);
     });
     p.wait_for(h, asked);
     asked
@@ -95,6 +95,15 @@ hosted_test!(content_search_hits_open_pdfs_at_their_page, |h| {
         pdf_page(h).is_some_and(|(viewer, _)| viewer != shown)
     }));
 
+    // A file found by name, though, keeps the preview already showing it.
+    let (shown, _) = pdf_page(&h).expect("other.pdf shown");
+    let path = other.clone();
+    upd(&mut h, move |a, tx| {
+        crate::preview::show_search_file(a, &path, "other.pdf".to_owned(), tx);
+    });
+    while h.turn() {}
+    assert_eq!(pdf_page(&h).map(|(viewer, _)| viewer), Some(shown));
+
     // A hit's page goes with its load: a load of another file, or the preview letting go of
     // the file, drops it, and a later plain preview of its file opens at the first page.
     hit(&mut h, &p, &report, Some(12));
@@ -135,7 +144,7 @@ hosted_test!(content_search_hits_open_pdfs_at_their_page, |h| {
     let path = report.clone();
     upd(&mut h, move |a, tx| {
         let place = Some(ContentPlace::Page(20));
-        crate::preview::show_search_file(a, &path, "report.pdf".to_owned(), place, tx);
+        crate::preview::show_search_hit(a, &path, "report.pdf".to_owned(), place, tx);
     });
     set_drawer_suspended(&mut h, false);
     p.wait_for(&mut h, asked);
@@ -145,49 +154,59 @@ hosted_test!(content_search_hits_open_pdfs_at_their_page, |h| {
 });
 
 thread_local! {
-    static HELD: Cell<bool> = const { Cell::new(false) };
+    /// Decoders starting at this tick or later are held by a file operation.
+    static HELD_FROM: Cell<Option<u32>> = const { Cell::new(None) };
     static TICKS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A 10 s clip whose decoders a file operation holds while [`HELD`] is set; records where each
-/// started one starts.
-fn held_while(media: SandboxedMedia, tick: u32) -> Result<Session, String> {
-    if HELD.get() {
+/// A 10 s recording whose decoders [`HELD_FROM`] holds; records where each started one starts.
+fn held_from(media: SandboxedMedia, tick: u32) -> Result<Session, String> {
+    if HELD_FROM.get().is_some_and(|from| tick >= from) {
         return Err(HELD_FOR_OPERATION.to_owned());
     }
     TICKS.with_borrow_mut(|ticks| ticks.push(tick));
-    video_10s(media, tick)
+    audio_10s(media, tick)
+}
+
+/// Opens `path`, a recording, from a content search at 4 s; answers the load and its retry.
+fn held_hit(h: &mut Offscreen, p: &Recorded, path: &Path) {
+    let asked = p.count();
+    let shown = path.to_path_buf();
+    upd(h, move |a, tx| {
+        let place = Some(ContentPlace::Time(Duration::from_secs(4)));
+        crate::preview::show_search_hit(a, &shown, "talk.mp3".to_owned(), place, tx);
+    });
+    p.wait_for(h, asked);
+    p.answer_as(asked, "audio/mpeg", sandboxed(path.to_path_buf(), true));
+    p.wait_for(h, asked + 1);
+    HELD_FROM.set(None);
+    p.answer_as(asked + 1, "audio/mpeg", sandboxed(path.to_path_buf(), true));
 }
 
 hosted_test!(
     content_search_hits_held_before_their_time_start_there,
     |h| {
         let p = Recorded::default();
-        let dir = listed_with(&mut h, &[("clip.mp4", "")]);
+        let dir = listed_with(&mut h, &[("talk.mp3", "")]);
         disable_auto_preview(&mut h);
         install(&mut h, &p);
-        let clip = dir.path().join("clip.mp4");
-        HELD.set(true);
-        START_DECODER.set(Some(held_while));
-
-        // The decoder stays held past its own retries, before the clip's header: the clip loads
-        // again, and once the operation ends it starts at the hit's time.
-        let asked = p.count();
-        let path = clip.clone();
-        upd(&mut h, move |a, tx| {
-            let place = Some(ContentPlace::Time(Duration::from_secs(4)));
-            crate::preview::show_search_file(a, &path, "clip.mp4".to_owned(), place, tx);
-        });
-        p.wait_for(&mut h, asked);
-        p.answer_as(asked, "video/mp4", sandboxed(clip.clone(), false));
-        p.wait_for(&mut h, asked + 1);
-        HELD.set(false);
-        p.answer_as(asked + 1, "video/mp4", sandboxed(clip, false));
+        let talk = dir.path().join("talk.mp3");
+        START_DECODER.set(Some(held_from));
         let tick = strata_preview::media::seek_tick(4_000_000, 10_000_000);
-        let started = h.run_until(PATIENCE, |_| {
-            TICKS.with_borrow(|ticks| ticks.contains(&tick))
-        });
+
+        // A file operation holds the decoder past its own retries before it reached the hit's
+        // time, before the header or once restarted there: the recording loads again, and once
+        // the operation ends it starts at the hit's time (audio keeps no resume position).
+        for held in [0, tick] {
+            TICKS.with_borrow_mut(Vec::clear);
+            HELD_FROM.set(Some(held));
+            held_hit(&mut h, &p, &talk);
+            let started = h.run_until(PATIENCE, |_| {
+                TICKS.with_borrow(|ticks| ticks.last() == Some(&tick))
+            });
+            let ticks = TICKS.with_borrow(Clone::clone);
+            assert!(started, "held from {held}: {ticks:?}");
+        }
         START_DECODER.set(None);
-        assert!(started, "{:?}", TICKS.with_borrow(Clone::clone));
     }
 );
