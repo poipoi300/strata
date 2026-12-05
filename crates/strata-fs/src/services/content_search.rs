@@ -4,7 +4,8 @@
 //!
 //! Strata never starts or manages `media-index`. Each request is one short-lived connection to
 //! `$XDG_RUNTIME_DIR/media-index.sock` carrying one line of JSON each way (protocol v1). When the
-//! socket is missing or refuses, callers get [`ContentError::Offline`] and nothing else changes.
+//! socket is missing or refuses, callers get [`ContentError::Offline`] and nothing else changes;
+//! a daemon that took the request but gave no answer in time has [`ContentError::Failed`].
 //! Every call blocks until the daemon answers or its timeout passes, so callers run it off the UI
 //! thread.
 
@@ -13,7 +14,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     ops::Range,
     os::unix::net::UnixStream,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -93,9 +94,10 @@ pub struct ContentStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentError {
-    /// Nothing answers on the socket: the daemon isn't running.
+    /// Nothing listens on the socket: the daemon isn't running.
     Offline(String),
-    /// The daemon answered, but with an error or a reply Strata can't read.
+    /// The daemon took the request but answered with an error, a reply Strata can't read, or
+    /// nothing in time.
     Failed(String),
 }
 
@@ -125,10 +127,6 @@ impl ContentIndex {
         Self {
             socket: socket.into(),
         }
-    }
-
-    pub fn socket(&self) -> &Path {
-        &self.socket
     }
 
     pub fn status(&self) -> Result<ContentStatus, ContentError> {
@@ -170,24 +168,24 @@ impl ContentIndex {
         request: &Request<'_>,
         timeout: Duration,
     ) -> Result<T, ContentError> {
-        let offline = |error: std::io::Error| {
-            ContentError::Offline(format!("{}: {error}", self.socket.display()))
-        };
-        let mut stream = UnixStream::connect(&self.socket).map_err(offline)?;
+        let socket = self.socket.display();
+        let mut stream = UnixStream::connect(&self.socket)
+            .map_err(|error| ContentError::Offline(format!("{socket}: {error}")))?;
+        let failed = |error: std::io::Error| ContentError::Failed(format!("{socket}: {error}"));
         stream
             .set_read_timeout(Some(timeout))
             .and_then(|()| stream.set_write_timeout(Some(timeout)))
-            .map_err(offline)?;
+            .map_err(failed)?;
         let mut line = serde_json::to_vec(request)
             .map_err(|error| ContentError::Failed(format!("request: {error}")))?;
         line.push(b'\n');
-        stream.write_all(&line).map_err(offline)?;
+        stream.write_all(&line).map_err(failed)?;
         let mut reply = String::new();
         let read = BufReader::new(stream.take(MAX_REPLY_BYTES))
             .read_line(&mut reply)
-            .map_err(offline)?;
+            .map_err(failed)?;
         if read == 0 {
-            return Err(ContentError::Offline(
+            return Err(ContentError::Failed(
                 "media-index closed the connection without replying".to_owned(),
             ));
         }

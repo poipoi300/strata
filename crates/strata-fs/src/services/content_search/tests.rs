@@ -42,6 +42,28 @@ fn a_missing_daemon_is_offline() {
 }
 
 #[test]
+fn a_daemon_that_never_answers_fails_and_is_not_offline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("media-index.sock");
+    let listener = UnixListener::bind(&socket).expect("bind the fake daemon");
+    let served = thread::spawn(move || {
+        // Closes the first connection without a reply, and keeps the second one silent.
+        drop(listener.accept().expect("accept"));
+        let (silent, _) = listener.accept().expect("accept");
+        thread::sleep(Duration::from_secs(2));
+        drop(silent);
+    });
+    let index = ContentIndex::at(&socket);
+    for _ in 0..2 {
+        assert!(matches!(
+            index.search("fox", ContentMode::Exact, 20),
+            Err(ContentError::Failed(_))
+        ));
+    }
+    served.join().expect("the daemon");
+}
+
+#[test]
 fn status_and_searches_speak_protocol_v1() {
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("media-index.sock");
