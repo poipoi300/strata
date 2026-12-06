@@ -998,6 +998,7 @@ fn ctrl_k_contents_indexes_its_folder_and_lists_the_folders_results_first() {
                 total_bytes: 900,
                 done_files: 1,
                 done_bytes: 400,
+                ..IndexRun::default()
             };
             let shown = rust_i18n::t!(
                 "Indexing %{progress}",

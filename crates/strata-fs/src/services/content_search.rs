@@ -104,6 +104,8 @@ pub struct ContentStatus {
     pub failed: Vec<(PathBuf, String)>,
     /// The indexing requests running now.
     pub runs: Vec<IndexRun>,
+    /// The folders of each request waiting for `resume`, paused before it could run.
+    pub queued: Vec<Vec<PathBuf>>,
     /// The embedding model.
     pub model: Option<String>,
     /// Whether the model is loaded on the GPU.
@@ -114,6 +116,8 @@ pub struct ContentStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexRun {
     pub roots: Vec<PathBuf>,
+    /// Still walking its folders: its totals are not known yet.
+    pub scanning: bool,
     pub total_files: u64,
     pub total_bytes: u64,
     pub done_files: u64,
@@ -128,6 +132,16 @@ pub struct ContentEstimate {
     /// New or changed files: what indexing the folder would process now.
     pub pending_files: u64,
     pub pending_bytes: u64,
+}
+
+/// How an `index_folders` request ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Indexed {
+    /// The folder is indexed.
+    Done,
+    /// Indexing is paused: the daemon keeps the request until `resume`
+    /// ([`ContentStatus::queued`]).
+    Paused,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,7 +203,10 @@ impl ContentIndex {
             query,
             mode: mode.wire(),
             limit: limit.clamp(1, MAX_CONTENT_HITS),
-            roots: within.map(|folder| vec![wire_path(folder)]),
+            roots: within
+                .map(wire_path)
+                .transpose()?
+                .map(|folder| vec![folder]),
         };
         let reply: SearchReply = self.ask(&request, mode.timeout())?;
         Ok(reply.hits.into_iter().map(WireHit::into_hit).collect())
@@ -199,20 +216,23 @@ impl ContentIndex {
     /// folder, so it can take a while.
     pub fn estimate(&self, folder: &Path) -> Result<ContentEstimate, ContentError> {
         let request = Request::Estimate {
-            roots: vec![wire_path(folder)],
+            roots: vec![wire_path(folder)?],
         };
         let reply: EstimateReply = self.ask(&request, ESTIMATE_TIMEOUT)?;
         Ok(reply.into_estimate())
     }
 
-    /// Indexes `folder`, answering once it is done: [`ContentStatus::runs`] shows its progress
-    /// meanwhile. The daemon keeps `folder` as one of its own folders.
-    pub fn index(&self, folder: &Path) -> Result<(), ContentError> {
+    /// Indexes `folder`, answering once it is done or paused: [`ContentStatus::runs`] shows its
+    /// progress meanwhile. The daemon keeps `folder` as one of its own folders.
+    pub fn index(&self, folder: &Path) -> Result<Indexed, ContentError> {
         let request = Request::IndexFolders {
-            roots: vec![wire_path(folder)],
+            roots: vec![wire_path(folder)?],
         };
-        let _: serde::de::IgnoredAny = self.ask(&request, INDEX_TIMEOUT)?;
-        Ok(())
+        let reply: IndexReply = self.ask(&request, INDEX_TIMEOUT)?;
+        Ok(match reply.state.as_deref() {
+            Some("paused") => Indexed::Paused,
+            _ => Indexed::Done,
+        })
     }
 
     /// Pauses indexing between files.
@@ -221,16 +241,17 @@ impl ContentIndex {
         Ok(())
     }
 
-    /// Resumes indexing. The daemon answers once the interrupted work is done.
+    /// Resumes indexing. The daemon answers once the paused requests it kept are done.
     pub fn resume(&self) -> Result<(), ContentError> {
         let _: serde::de::IgnoredAny = self.ask(&Request::Resume, INDEX_TIMEOUT)?;
         Ok(())
     }
 
-    /// Forgets `folder`: the daemon stops indexing it and drops what it indexed there.
+    /// Forgets `folder`: the daemon drops what it indexed there. It refuses (`busy`) while a
+    /// running or paused request covers `folder`.
     pub fn remove_folder(&self, folder: &Path) -> Result<(), ContentError> {
         let request = Request::RemoveRoot {
-            root: wire_path(folder),
+            root: wire_path(folder)?,
         };
         let _: serde::de::IgnoredAny = self.ask(&request, CONTROL_TIMEOUT)?;
         Ok(())
@@ -281,9 +302,12 @@ fn decode<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T, ContentError> {
         .map_err(|error| ContentError::Failed(format!("unexpected reply: {error}")))
 }
 
-/// A path as the daemon takes it: a string, lossy for the rare path that isn't UTF-8.
-fn wire_path(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+/// A path as the daemon takes it: a string. A path that isn't UTF-8 has none: a lossy one could
+/// name another folder.
+fn wire_path(path: &Path) -> Result<String, ContentError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ContentError::Failed(format!("{}: not a UTF-8 path", path.display())))
 }
 
 /// Where the daemon listens: `$XDG_RUNTIME_DIR/media-index.sock`, or under `~/.cache/media-index`
@@ -397,6 +421,11 @@ impl StatusReply {
                 .map(|(path, why)| (PathBuf::from(path), why))
                 .collect(),
             runs: indexing.runs.into_iter().map(WireRun::into_run).collect(),
+            queued: indexing
+                .queued
+                .into_iter()
+                .map(|roots| roots.into_iter().map(PathBuf::from).collect())
+                .collect(),
             model: self.backend.map(|backend| backend.model_id),
             gpu_resident: self.gpu.map(|gpu| gpu.gpu_resident),
         }
@@ -415,12 +444,16 @@ struct WireIndexing {
     failed_paths: BTreeMap<String, String>,
     #[serde(default)]
     runs: Vec<WireRun>,
+    #[serde(default)]
+    queued: Vec<Vec<String>>,
 }
 
 #[derive(Deserialize)]
 struct WireRun {
     #[serde(default)]
     roots: Vec<String>,
+    #[serde(default)]
+    scanning: bool,
     #[serde(default)]
     total_files: u64,
     #[serde(default)]
@@ -435,6 +468,7 @@ impl WireRun {
     fn into_run(self) -> IndexRun {
         IndexRun {
             roots: self.roots.into_iter().map(PathBuf::from).collect(),
+            scanning: self.scanning,
             total_files: self.total_files,
             total_bytes: self.total_bytes,
             done_files: self.done_files,
@@ -473,6 +507,12 @@ impl EstimateReply {
             pending_bytes: self.pending_bytes.unwrap_or(self.total_bytes),
         }
     }
+}
+
+#[derive(Deserialize)]
+struct IndexReply {
+    #[serde(default)]
+    state: Option<String>,
 }
 
 #[derive(Deserialize)]

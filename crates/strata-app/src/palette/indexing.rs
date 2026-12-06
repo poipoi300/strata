@@ -252,7 +252,7 @@ fn start(app: &mut App, folder: PathBuf) {
     let later = app.palette.later.clone();
     glib::MainContext::default().spawn_local(async move {
         let asked = folder.clone();
-        let result = gio::spawn_blocking(move || index.index(&asked))
+        let result = gio::spawn_blocking(move || index.index(&asked).map(drop))
             .await
             .unwrap_or_else(|_| Err(stopped()));
         later.then(move |app: &mut App, tx: &mut Tx| indexed(app, &folder, result, tx));
