@@ -75,8 +75,12 @@ pub(super) struct Here {
     state: Folder,
     /// The next call asks the daemon to index the folder; otherwise it reads `status`.
     ask: bool,
-    /// What made the opening ask again while the folder waited for the user: once each.
-    prompted: HashSet<Prompt>,
+    /// The unfinished requests for the folders the consent row shows, by their daemon's instance
+    /// and id, that had the opening ask again while the row showed: once each.
+    prompted: HashSet<(String, u64)>,
+    /// The ask the consent row answers confirmed the folders it shows: the user's consent to
+    /// them, given since in another window, doesn't ask again.
+    row_confirmed: bool,
     /// The request followed, once the daemon named one.
     followed: Option<Followed>,
     /// How many times in a row the opening asked again for a request the daemon lost.
@@ -84,15 +88,6 @@ pub(super) struct Here {
     /// Nothing was left to index when the opening's ask made its request: the folder shows
     /// indexed until the request finds files after all.
     quiet: bool,
-}
-
-/// What, seen while the folder waits for the user, has the opening ask the daemon again.
-#[derive(Hash, PartialEq, Eq)]
-enum Prompt {
-    /// An unfinished request for the folders the row shows, by its daemon's instance and id.
-    Request(String, u64),
-    /// The user's consent to those folders.
-    Agreed(BTreeSet<PathBuf>),
 }
 
 /// A request the daemon named, followed by its id.
@@ -184,19 +179,19 @@ impl Here {
     /// The daemon answered the opening's ask, which `confirmed` the folders named: when to call
     /// it next.
     fn asked(&mut self, asked: Asked, confirmed: Option<&[PathBuf]>) -> Option<Duration> {
-        if let Some(confirmed) = confirmed {
-            self.prompted.insert(Prompt::Agreed(set(confirmed)));
-        }
         self.ask = false;
         match asked {
             Asked::Consent(consent) => {
                 self.roots = Some(consent.roots.clone());
                 let roots = set(&consent.roots);
-                // Agreed meanwhile, here or in another window: asked again, confirmed.
-                if agreed(&roots) && self.prompted.insert(Prompt::Agreed(roots)) {
+                let confirmed = confirmed.is_some_and(|confirmed| set(confirmed) == roots);
+                // Agreed, here or in another window, to folders this ask didn't confirm: asked
+                // again, confirming them.
+                if agreed(&roots) && !confirmed {
                     self.ask = true;
                     return Some(Duration::ZERO);
                 }
+                self.row_confirmed = confirmed;
                 self.state = Folder::Waiting {
                     files: consent.pending_files,
                     bytes: consent.pending_bytes,
@@ -240,9 +235,10 @@ impl Here {
     }
 
     /// A `status` read while the folder waits for the user. A request for the folders the row
-    /// shows, seen for the first time, or the user's consent to them, given in another window,
-    /// has the daemon asked again, once each: only its answer says whether the opening joins
-    /// that request. Otherwise the daemon is read again: an ask would walk the whole folder.
+    /// shows, seen for the first time, has the daemon asked again, once each: only its answer
+    /// says whether the opening joins that request. So has the user's consent to them, given in
+    /// another window, unless the row's ask confirmed them already. Otherwise the daemon is read
+    /// again: an ask would walk the whole folder.
     fn waited(&mut self, status: &ContentStatus) -> Option<Duration> {
         let Folder::Waiting { roots, .. } = &self.state else {
             // Agreed while the read was on its way.
@@ -252,16 +248,9 @@ impl Here {
         let requests = status.requests.iter();
         let started = requests
             .filter(|request| request.state.unfinished() && set(&request.run.roots) == roots);
-        let mut prompts: Vec<_> = started
-            .map(|request| Prompt::Request(status.instance.clone(), request.id))
-            .collect();
-        if agreed(&roots) {
-            prompts.push(Prompt::Agreed(roots));
-        }
-        let prompted = prompts
-            .into_iter()
-            .map(|prompt| self.prompted.insert(prompt));
-        self.ask = prompted.fold(false, |any, new| any | new);
+        let prompts = started.map(|request| (status.instance.clone(), request.id));
+        let new = prompts.fold(false, |any, prompt| self.prompted.insert(prompt) | any);
+        self.ask = new || (agreed(&roots) && !self.row_confirmed);
         Some(if self.ask { Duration::ZERO } else { WAITING })
     }
 
@@ -374,6 +363,7 @@ pub(super) fn open(app: &mut App) {
         roots: None,
         ask: true,
         prompted: HashSet::new(),
+        row_confirmed: false,
         state: state.unwrap_or(Folder::Checking),
         followed: None,
         retries: 0,

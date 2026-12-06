@@ -3237,3 +3237,54 @@ fn files_done_before_a_pause_refresh_the_results() {
         },
     );
 }
+
+#[test]
+fn consent_to_a_folder_holds_when_an_alias_names_it_again() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "consent_to_a_folder_holds_when_an_alias_names_it_again",
+        |mut h| {
+            let folder = ready(&mut h);
+            let base = std::path::PathBuf::from(resolved(&folder));
+            let (first, second) = (base.join("first"), base.join("second"));
+            let alias = base.join("alias");
+            let point = |to: &std::path::Path| {
+                let _ = std::fs::remove_file(&alias);
+                std::os::unix::fs::symlink(to, &alias).unwrap();
+            };
+            let spec = Spec::new();
+            let names = [&first, &second].map(|big| {
+                std::fs::create_dir_all(big).unwrap();
+                big.to_string_lossy().into_owned()
+            });
+            spec.with(|d| {
+                for name in &names {
+                    d.left.insert(name.clone(), (2, super::indexing::LARGE + 1));
+                }
+            });
+            point(&first);
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            list(&mut h, &alias);
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_some()));
+
+            // The alias names the second folder as the user agrees to the first, and the first
+            // again as the user agrees to the second.
+            point(&second);
+            press(&mut h, Key::Enter, Mods::default());
+            assert!(h.run_until(PATIENCE, |h| {
+                asks(&daemon).len() == 2 && item(h, ":index").is_some()
+            }));
+            point(&first);
+            press(&mut h, Key::Enter, Mods::default());
+
+            // The first, agreed to already, is confirmed: it indexes without asking the user.
+            assert!(h.run_until(PATIENCE, |_| jobs(&spec) == [(1, "running")]));
+            assert_eq!(
+                asks(&daemon).last(),
+                Some(&ask_for(&alias, Some(&names[0])))
+            );
+        },
+    );
+}
