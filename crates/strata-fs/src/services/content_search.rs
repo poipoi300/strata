@@ -10,11 +10,12 @@
 //! thread.
 
 use std::{
+    collections::BTreeMap,
     env,
     io::{BufRead, BufReader, Read, Write},
     ops::Range,
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -28,6 +29,13 @@ const STATUS_TIMEOUT: Duration = Duration::from_millis(800);
 const EXACT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// A hybrid search can load the encoder on its first query.
 const HYBRID_TIMEOUT: Duration = Duration::from_secs(10);
+/// A control request (pause, resume, removing a folder) the daemon answers at once.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+/// `index_folders` with `confirm` first walks the whole folder and checks each file against the
+/// index.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// `resume` answers once the paused requests are done, which takes as long as their files do.
+const RESUME_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024;
 /// The most hits one search asks for (`search`'s `limit`).
 pub const MAX_CONTENT_HITS: usize = 200;
@@ -84,12 +92,161 @@ pub struct ContentHit {
     pub snippet: Option<Snippet>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContentStatus {
     /// `idle`, `running` or `paused`.
     pub state: String,
     pub indexed_files: u64,
+    /// The folders the daemon indexes.
     pub roots: Vec<PathBuf>,
+    /// Indexed files by the daemon's kind: `image`, `pdf`, `document`, `audio`, `video`.
+    pub counts_by_kind: BTreeMap<String, u64>,
+    /// Files that failed to index, with why.
+    pub failed: Vec<(PathBuf, String)>,
+    /// The indexing requests running now, or waiting their turn.
+    pub runs: Vec<IndexRun>,
+    /// The folders of each request waiting for `resume`, paused before it could run.
+    pub queued: Vec<Vec<PathBuf>>,
+    /// The requests `index_folders` made that have not ended, and those that ended in the last
+    /// minutes, in id order.
+    pub requests: Vec<IndexRequest>,
+    /// The daemon process, fixed for its life: a request id from another is gone. Empty from a
+    /// daemon too old to say.
+    pub instance: String,
+    /// The embedding model.
+    pub model: Option<String>,
+    /// Whether the model is loaded on the GPU.
+    pub gpu_resident: Option<bool>,
+}
+
+/// An indexing request's folders, as the daemon resolved them, with the files it found to index
+/// and those it has finished.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexRun {
+    pub roots: Vec<PathBuf>,
+    /// Waiting its turn or still walking its folders: its totals are not known yet.
+    pub scanning: bool,
+    pub total_files: u64,
+    pub total_bytes: u64,
+    pub done_files: u64,
+    pub done_bytes: u64,
+}
+
+/// A request `index_folders` made, as [`ContentStatus::requests`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexRequest {
+    /// Unique within the daemon's [`ContentStatus::instance`].
+    pub id: u64,
+    pub state: RequestState,
+    /// Its folders and progress; while paused, as they stood when it paused.
+    pub run: IndexRun,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestState {
+    /// Waiting for older requests.
+    Waiting,
+    /// Walking its folders, or indexing.
+    Running,
+    /// Queued by a pause until `resume`.
+    Paused,
+    /// Ended normally, with nothing to do among them.
+    Done,
+    /// Ended with an error.
+    Failed,
+}
+
+impl RequestState {
+    fn parse(state: &str) -> Option<Self> {
+        Some(match state {
+            "waiting" => Self::Waiting,
+            "running" => Self::Running,
+            "paused" => Self::Paused,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            _ => return None,
+        })
+    }
+
+    /// Waiting, running or paused.
+    pub fn unfinished(self) -> bool {
+        matches!(self, Self::Waiting | Self::Running | Self::Paused)
+    }
+}
+
+/// Why the daemon asks the user before indexing a folder, gravest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caution {
+    /// The whole file system.
+    Root,
+    /// The user's home folder.
+    Home,
+    /// A network share.
+    Network,
+    /// More to index than the client allowed.
+    Size,
+}
+
+impl Caution {
+    fn parse(why: &str) -> Option<Self> {
+        Some(match why {
+            "root" => Self::Root,
+            "home" => Self::Home,
+            "network" => Self::Network,
+            "size" => Self::Size,
+            _ => return None,
+        })
+    }
+}
+
+/// How the daemon answered a request to index a folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// It asks the user first: nothing started.
+    Consent(Consent),
+    /// The request indexing the folder, made now or already there.
+    Request(Requested),
+    /// The daemon is shutting down: nothing started, and it is asked again once it is back.
+    ShuttingDown,
+    /// The connection broke, or nothing came back in time, before the daemon answered: whether
+    /// a request started is unknown, so it is asked again.
+    Interrupted,
+}
+
+/// What the daemon would index, and why it asks the user first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Consent {
+    /// Gravest first; only those Strata knows.
+    pub why: Vec<Caution>,
+    /// The folders as the daemon resolved them: what the user agrees to.
+    pub roots: Vec<PathBuf>,
+    pub pending_files: u64,
+    pub pending_bytes: u64,
+}
+
+/// The request indexing a folder: followed by its id in [`ContentStatus::requests`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Requested {
+    pub id: u64,
+    pub state: RequestState,
+    /// The request's folders, as the daemon resolved them.
+    pub roots: Vec<PathBuf>,
+    /// Another request for the same folders, unfinished, which this one joined.
+    pub joined: bool,
+    /// What was left to index when the folder was estimated for this ask, if it was; a request
+    /// joined after that may have found more.
+    pub pending_files: Option<u64>,
+}
+
+/// How a request to forget a folder ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removed {
+    /// The daemon forgot the folder.
+    Done,
+    /// A running or paused request covers the folder: the daemon kept it.
+    Busy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,24 +288,17 @@ impl ContentIndex {
 
     pub fn status(&self) -> Result<ContentStatus, ContentError> {
         let reply: StatusReply = self.ask(&Request::Status, STATUS_TIMEOUT)?;
-        Ok(ContentStatus {
-            state: reply.indexing.state,
-            indexed_files: reply.indexing.indexed_files,
-            roots: reply
-                .indexing
-                .roots
-                .into_iter()
-                .map(PathBuf::from)
-                .collect(),
-        })
+        Ok(reply.into_status())
     }
 
-    /// The best `limit` hits for `query`, best first. An empty query has none.
+    /// The best `limit` hits for `query`, best first, from files under `within` or anywhere.
+    /// An empty query has none.
     pub fn search(
         &self,
         query: &str,
         mode: ContentMode,
         limit: usize,
+        within: Option<&Path>,
     ) -> Result<Vec<ContentHit>, ContentError> {
         let query = query.trim();
         if query.is_empty() {
@@ -158,9 +308,71 @@ impl ContentIndex {
             query,
             mode: mode.wire(),
             limit: limit.clamp(1, MAX_CONTENT_HITS),
+            roots: within
+                .map(wire_path)
+                .transpose()?
+                .map(|folder| vec![folder]),
         };
         let reply: SearchReply = self.ask(&request, mode.timeout())?;
         Ok(reply.hits.into_iter().map(WireHit::into_hit).collect())
+    }
+
+    /// Asks the daemon to index `folder` in the background, answering at once with the request,
+    /// new or joined, that [`ContentStatus::requests`] follows, or that it is shutting down or the
+    /// exchange broke off. With more than `above_bytes` to
+    /// index, a home folder, the root or a network share, the daemon first asks for consent,
+    /// unless `confirmed` names the folders it resolves `folder` to; it walks the folder to tell,
+    /// so it can take a while. The daemon keeps `folder` as one of its own folders.
+    pub fn request_index(
+        &self,
+        folder: &Path,
+        above_bytes: u64,
+        confirmed: Option<&[PathBuf]>,
+    ) -> Result<Asked, ContentError> {
+        let confirmed_roots = confirmed
+            .map(|roots| roots.iter().map(|root| wire_path(root)).collect())
+            .transpose()?;
+        let request = Request::IndexFolders {
+            roots: vec![wire_path(folder)?],
+            wait: false,
+            confirm: Confirm { above_bytes },
+            confirmed_roots,
+        };
+        let reply = match self.exchange(&request, REQUEST_TIMEOUT) {
+            Ok(reply) => reply,
+            Err(ContentError::Failed(_)) => return Ok(Asked::Interrupted),
+            Err(offline) => return Err(offline),
+        };
+        if refused(&reply, "shutting_down") {
+            return Ok(Asked::ShuttingDown);
+        }
+        decode::<IndexReply>(&reply)?.into_asked()
+    }
+
+    /// Pauses indexing between files.
+    pub fn pause(&self) -> Result<(), ContentError> {
+        let _: serde::de::IgnoredAny = self.ask(&Request::Pause, CONTROL_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Resumes indexing. The daemon answers once the paused requests it kept are done.
+    pub fn resume(&self) -> Result<(), ContentError> {
+        let _: serde::de::IgnoredAny = self.ask(&Request::Resume, RESUME_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Forgets `folder`: the daemon drops what it indexed there. It refuses while a running or
+    /// paused request covers `folder` ([`Removed::Busy`]).
+    pub fn remove_folder(&self, folder: &Path) -> Result<Removed, ContentError> {
+        let request = Request::RemoveRoot {
+            root: wire_path(folder)?,
+        };
+        let reply = self.exchange(&request, CONTROL_TIMEOUT)?;
+        if refused(&reply, "busy") {
+            return Ok(Removed::Busy);
+        }
+        let _: serde::de::IgnoredAny = decode(&reply)?;
+        Ok(Removed::Done)
     }
 
     fn ask<T: for<'de> Deserialize<'de>>(
@@ -168,6 +380,11 @@ impl ContentIndex {
         request: &Request<'_>,
         timeout: Duration,
     ) -> Result<T, ContentError> {
+        decode(&self.exchange(request, timeout)?)
+    }
+
+    /// Sends `request` and reads the daemon's reply line, whatever it says.
+    fn exchange(&self, request: &Request<'_>, timeout: Duration) -> Result<String, ContentError> {
         let socket = self.socket.display();
         let mut stream = UnixStream::connect(&self.socket)
             .map_err(|error| ContentError::Offline(format!("{socket}: {error}")))?;
@@ -189,8 +406,17 @@ impl ContentIndex {
                 "media-index closed the connection without replying".to_owned(),
             ));
         }
-        decode(&reply)
+        Ok(reply)
     }
+}
+
+/// Whether the daemon refused a request with the error `code`.
+fn refused(reply: &str, code: &str) -> bool {
+    serde_json::from_str::<Envelope>(reply)
+        .ok()
+        .filter(|envelope| !envelope.ok)
+        .and_then(|envelope| envelope.error)
+        .is_some_and(|error| error.code == code)
 }
 
 /// A reply line as `T`, or the daemon's error.
@@ -206,6 +432,14 @@ fn decode<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T, ContentError> {
     }
     serde_json::from_str(line)
         .map_err(|error| ContentError::Failed(format!("unexpected reply: {error}")))
+}
+
+/// A path as the daemon takes it: a string. A path that isn't UTF-8 has none: a lossy one could
+/// name another folder.
+fn wire_path(path: &Path) -> Result<String, ContentError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ContentError::Failed(format!("{}: not a UTF-8 path", path.display())))
 }
 
 /// Where the daemon listens: `$XDG_RUNTIME_DIR/media-index.sock`, or under `~/.cache/media-index`
@@ -268,7 +502,26 @@ enum Request<'a> {
         query: &'a str,
         mode: &'a str,
         limit: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        roots: Option<Vec<String>>,
     },
+    IndexFolders {
+        roots: Vec<String>,
+        wait: bool,
+        confirm: Confirm,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirmed_roots: Option<Vec<String>>,
+    },
+    Pause,
+    Resume,
+    RemoveRoot {
+        root: String,
+    },
+}
+
+#[derive(Serialize)]
+struct Confirm {
+    above_bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -286,6 +539,41 @@ struct WireError {
 #[derive(Deserialize)]
 struct StatusReply {
     indexing: WireIndexing,
+    #[serde(default)]
+    gpu: Option<WireGpu>,
+    #[serde(default)]
+    backend: Option<WireBackend>,
+}
+
+impl StatusReply {
+    fn into_status(self) -> ContentStatus {
+        let indexing = self.indexing;
+        ContentStatus {
+            state: indexing.state,
+            indexed_files: indexing.indexed_files,
+            roots: indexing.roots.into_iter().map(PathBuf::from).collect(),
+            counts_by_kind: indexing.counts_by_kind,
+            failed: indexing
+                .failed_paths
+                .into_iter()
+                .map(|(path, why)| (PathBuf::from(path), why))
+                .collect(),
+            runs: indexing.runs.into_iter().map(WireRun::into_run).collect(),
+            queued: indexing
+                .queued
+                .into_iter()
+                .map(|roots| roots.into_iter().map(PathBuf::from).collect())
+                .collect(),
+            requests: indexing
+                .requests
+                .into_iter()
+                .filter_map(WireRequest::into_request)
+                .collect(),
+            instance: indexing.instance,
+            model: self.backend.map(|backend| backend.model_id),
+            gpu_resident: self.gpu.map(|gpu| gpu.gpu_resident),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -294,6 +582,121 @@ struct WireIndexing {
     indexed_files: u64,
     #[serde(default)]
     roots: Vec<String>,
+    #[serde(default)]
+    counts_by_kind: BTreeMap<String, u64>,
+    #[serde(default)]
+    failed_paths: BTreeMap<String, String>,
+    #[serde(default)]
+    runs: Vec<WireRun>,
+    #[serde(default)]
+    queued: Vec<Vec<String>>,
+    #[serde(default)]
+    requests: Vec<WireRequest>,
+    #[serde(default)]
+    instance: String,
+}
+
+#[derive(Deserialize)]
+struct WireRun {
+    #[serde(default)]
+    roots: Vec<String>,
+    #[serde(default)]
+    scanning: bool,
+    #[serde(default)]
+    total_files: u64,
+    #[serde(default)]
+    total_bytes: u64,
+    #[serde(default)]
+    done_files: u64,
+    #[serde(default)]
+    done_bytes: u64,
+}
+
+impl WireRun {
+    fn into_run(self) -> IndexRun {
+        IndexRun {
+            roots: self.roots.into_iter().map(PathBuf::from).collect(),
+            scanning: self.scanning,
+            total_files: self.total_files,
+            total_bytes: self.total_bytes,
+            done_files: self.done_files,
+            done_bytes: self.done_bytes,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WireRequest {
+    request: u64,
+    state: String,
+    #[serde(flatten)]
+    run: WireRun,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl WireRequest {
+    /// The request, unless it is in a state Strata doesn't know.
+    fn into_request(self) -> Option<IndexRequest> {
+        Some(IndexRequest {
+            id: self.request,
+            state: RequestState::parse(&self.state)?,
+            run: self.run.into_run(),
+            error: self.error,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct WireGpu {
+    gpu_resident: bool,
+}
+
+#[derive(Deserialize)]
+struct WireBackend {
+    model_id: String,
+}
+
+#[derive(Deserialize)]
+struct IndexReply {
+    request: Option<u64>,
+    state: String,
+    #[serde(default)]
+    roots: Vec<PathBuf>,
+    #[serde(default)]
+    joined: bool,
+    #[serde(default)]
+    why: Vec<String>,
+    pending_files: Option<u64>,
+    pending_bytes: Option<u64>,
+}
+
+impl IndexReply {
+    fn into_asked(self) -> Result<Asked, ContentError> {
+        let unexpected = || ContentError::Failed(format!("unexpected reply: {}", self.state));
+        if self.state == "needs_consent" {
+            return Ok(Asked::Consent(Consent {
+                why: self
+                    .why
+                    .iter()
+                    .filter_map(|why| Caution::parse(why))
+                    .collect(),
+                roots: self.roots,
+                pending_files: self.pending_files.unwrap_or_default(),
+                pending_bytes: self.pending_bytes.unwrap_or_default(),
+            }));
+        }
+        let (Some(id), Some(state)) = (self.request, RequestState::parse(&self.state)) else {
+            return Err(unexpected());
+        };
+        Ok(Asked::Request(Requested {
+            id,
+            state,
+            roots: self.roots,
+            joined: self.joined,
+            pending_files: self.pending_files,
+        }))
+    }
 }
 
 #[derive(Deserialize)]

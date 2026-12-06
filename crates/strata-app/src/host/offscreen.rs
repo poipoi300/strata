@@ -102,7 +102,7 @@ impl Offscreen {
     }
 
     /// The proof this host's thread owns the default GLib context, for another host beside it.
-    #[cfg(feature = "qa")]
+    #[cfg(any(test, feature = "qa"))]
     pub(crate) fn ui(&self) -> UiThread {
         self.ui
     }

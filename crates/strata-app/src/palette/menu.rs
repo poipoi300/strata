@@ -22,6 +22,8 @@ const KEY: &str = "palette-menu";
 
 /// The row's action.
 const REVEAL: &str = "open-containing-folder";
+/// An indexed folder's row's action, in the index details.
+const REMOVE: &str = "remove-from-index";
 
 /// The part: the menu's state is the palette's (`app.palette.menu`).
 pub(crate) struct PaletteMenu;
@@ -40,6 +42,12 @@ impl Part for PaletteMenu {
 
 /// A right-click on the result `id`, now highlighted, at `at`.
 pub(super) fn open(app: &mut App, id: &str, at: Point) {
+    let target = MenuTarget::Other(Rc::new(id.to_owned()));
+    if let Some(folder) = super::stats::folder(app, id) {
+        let model = folder_menu(app, &folder);
+        app.palette.menu.open(target, at, model);
+        return;
+    }
     let has_folder = Path::new(id)
         .parent()
         .is_some_and(|folder| !folder.as_os_str().is_empty());
@@ -48,8 +56,39 @@ pub(super) fn open(app: &mut App, id: &str, at: Point) {
         .shortcut(keys::label(&Keys::One(OPEN_CONTAINING_FOLDER.shown())))
         .enabled(has_folder);
     let model = MenuModel::new().section(Section::new([row]));
-    let target = MenuTarget::Other(Rc::new(id.to_owned()));
     app.palette.menu.open(target, at, model);
+}
+
+/// The menu of an indexed folder's row: removing it from the index, which the daemon refuses
+/// while a request covers the folder.
+fn folder_menu(app: &App, folder: &Path) -> MenuModel {
+    let row = Item::new(REMOVE, tr("Remove from index"))
+        .icon(IconName::Trash)
+        .enabled(!super::stats::busy_folder(app, folder));
+    MenuModel::new().section(Section::new([row]))
+}
+
+/// The index details were read again: an indexed folder's open menu follows them, and closes
+/// once its row is gone. Whether it changed.
+pub(super) fn follow(app: &mut App) -> bool {
+    let Some(MenuTarget::Other(target)) = app.palette.menu.target() else {
+        return false;
+    };
+    let id = target.downcast_ref::<String>();
+    let Some(id) = id.filter(|id| super::stats::folder_row(id)).cloned() else {
+        return false;
+    };
+    let Some(folder) = super::stats::folder(app, &id) else {
+        // The folder left the index, in another window or another client.
+        app.palette.menu.close();
+        return true;
+    };
+    let model = folder_menu(app, &folder);
+    if app.palette.menu.model() == Some(&model) {
+        return false;
+    }
+    app.palette.menu.update_model(model);
+    true
 }
 
 fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
@@ -64,7 +103,8 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     Some(menu)
 }
 
-/// The row was chosen; the menu has closed. The palette reveals the result and closes.
+/// The row was chosen; the menu has closed. The palette reveals the result and closes, or the
+/// indexed folder leaves the index.
 fn chosen(app: &mut App, intent: MenuIntent, tx: &mut Tx) {
     let MenuIntent::Activate { target, action } = intent;
     let MenuTarget::Other(target) = target else {
@@ -73,6 +113,10 @@ fn chosen(app: &mut App, intent: MenuIntent, tx: &mut Tx) {
     let Some(id) = target.downcast_ref::<String>() else {
         return;
     };
+    if &*action == REMOVE {
+        super::stats::remove(app, id);
+        return;
+    }
     if &*action != REVEAL {
         return;
     }

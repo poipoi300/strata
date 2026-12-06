@@ -50,8 +50,14 @@ pub enum PaletteIntent {
     FieldMenu {
         at: Point,
     },
+    /// An action row ([`super::RowKind::Action`]) chosen: the palette stays open.
+    Act {
+        id: String,
+    },
     /// A switch key ([`super::SearchPalette::switch_keys`]): the host swaps what it searches.
     Switch,
+    /// The info button, or an info key ([`super::SearchPalette::info_keys`]).
+    Info,
     /// The palette closed. After `Open` or `Reveal` too.
     Closed {
         by: By,

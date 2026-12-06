@@ -5,22 +5,23 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rune::{
-    Align, Chord, Color, El, GrowthSpec, LiveRegion, PointerPress, ScrollSpec, TextStyle, Tx, col,
-    el, icon, row, text,
+    Align, Chord, Color, Cursor, El, GrowthSpec, LiveRegion, PointerPress, ScrollSpec, TextStyle,
+    Tx, col, el, icon, row, text,
 };
 use rune_kit::{Spinner, TableStyle};
 use strata_kit::density::{PALETTE_LINE_GAP, PALETTE_RULE, PALETTE_THUMB};
 use strata_kit::icons::IconName;
 use strata_kit::look::Look;
 
-use super::data::PaletteItem;
+use super::data::{PaletteItem, RowKind};
 use super::intent::{PaletteIntent, Via};
 use super::mode::{PaletteMode, ResultKind};
 use super::model::Phase;
 use super::state::{PaletteState, Polled};
 use super::{
-    BAR_GAP, BAR_HEIGHT, FOOTER_GAP, FOOTER_HEIGHT, HINT_GAP, HINT_ICON, PAD_X, PANEL_WIDTH,
-    RESULTS_HEIGHT, ROW_GAP, STATUS_PAD_X, STATUS_PAD_Y, field, option_key, results_key,
+    BAR_GAP, BAR_HEIGHT, DETAILS_HEIGHT, FOOTER_GAP, FOOTER_HEIGHT, HEADING_HEIGHT, HINT_GAP,
+    HINT_ICON, PAD_X, PANEL_WIDTH, RESULTS_HEIGHT, ROW_GAP, STATUS_PAD_X, STATUS_PAD_Y, field,
+    option_key, results_key,
 };
 use crate::contract::{Entry, EntryId, EntryKind, MatchedText, OwnedGlyph, Point};
 use crate::dialog::DialogShell;
@@ -53,6 +54,8 @@ pub(super) struct FieldKeys {
     pub reveal: Rc<[Chord]>,
     /// [`SearchPalette::switch_keys`].
     pub switch: Rc<[Chord]>,
+    /// [`SearchPalette::info_keys`].
+    pub info: Rc<[Chord]>,
 }
 
 /// What the parts share.
@@ -74,6 +77,7 @@ pub struct SearchPalette<S> {
     new_tab: Vec<Chord>,
     reveal: Vec<Chord>,
     switch: Vec<Chord>,
+    info: Vec<Chord>,
     thumbs: Option<Thumbs<S>>,
     on_visible: Option<Visible<S>>,
     return_focus_on_open: Option<String>,
@@ -96,6 +100,7 @@ impl<S: 'static> SearchPalette<S> {
             new_tab: vec![Chord::parse("mod+enter").expect("a chord")],
             reveal: vec![Chord::parse("alt+enter").expect("a chord")],
             switch: Vec::new(),
+            info: Vec::new(),
             thumbs: None,
             on_visible: None,
             return_focus_on_open: None,
@@ -120,6 +125,13 @@ impl<S: 'static> SearchPalette<S> {
     /// None by default.
     pub fn switch_keys(mut self, chords: Vec<Chord>) -> Self {
         self.switch = chords;
+        self
+    }
+
+    /// Chords that emit [`PaletteIntent::Info`] from the field, in a mode with an info button
+    /// ([`PaletteMode::info`]). None by default.
+    pub fn info_keys(mut self, chords: Vec<Chord>) -> Self {
+        self.info = chords;
         self
     }
 
@@ -182,6 +194,7 @@ impl<S: 'static> SearchPalette<S> {
                 new_tab: self.new_tab.into(),
                 reveal: self.reveal.into(),
                 switch: self.switch.into(),
+                info: self.info.into(),
             },
             middle_opens: self.middle_opens,
             field_menu: self.field_menu,
@@ -214,8 +227,11 @@ impl<S: 'static> SearchPalette<S> {
                         thumbs: self.thumbs,
                         on_visible: self.on_visible,
                     },
-                ))
-                .child(footer(&cx, look, state, mode));
+                ));
+            if let Some(name) = &mode.details {
+                shell = shell.child(details(&cx, look, state, name));
+            }
+            shell = shell.child(footer(&cx, look, state, mode));
         }
         shell.build(look, layer);
     }
@@ -253,6 +269,9 @@ fn bar<S: 'static>(
                 .a11y_hidden(),
         )
         .child(combobox);
+    if let Some(name) = &mode.info {
+        bar = bar.child(info_button(cx, look, name));
+    }
     if state.busy() {
         bar = bar.child(
             el().key(format!("{}-busy", cx.key))
@@ -269,6 +288,89 @@ fn bar<S: 'static>(
         );
     }
     col().w_full().child(bar).child(rule(k.c.border_base))
+}
+
+/// The info button ([`PaletteMode::info`]): a quiet icon the field keeps its keyboard over.
+fn info_button<S: 'static>(cx: &Ctx<S>, look: &Look, name: &str) -> El {
+    let k = &look.kit;
+    let (access, emit) = (cx.access, cx.emit.clone());
+    row()
+        .key(format!("{}-info", cx.key))
+        .role("button")
+        .label(name.to_owned())
+        .help(name.to_owned())
+        .size(INFO_BUTTON, INFO_BUTTON)
+        .center()
+        .radius(look.round(INFO_RADIUS))
+        .cursor(Cursor::Pointer)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .preserve_focus_on_press(true)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            let polled = access(s).info();
+            route(&emit, s, polled, tx);
+        })
+        .child(
+            icon(look.icon(IconName::Info), look.icon_size.md)
+                .color(k.c.icon_muted)
+                .a11y_hidden(),
+        )
+}
+
+const INFO_BUTTON: f32 = 28.0;
+const INFO_RADIUS: f32 = 6.0;
+/// A heading's progress track.
+const TRACK: f32 = 2.0;
+
+/// The detail pane ([`PaletteMode::details`]): the highlighted result's path over its whole
+/// detail, scrolled from the top for each result.
+fn details<S: 'static>(cx: &Ctx<S>, look: &Look, state: &PaletteState, name: &str) -> El {
+    let k = &look.kit;
+    let item = state
+        .highlighted_item()
+        .filter(|item| item.kind == RowKind::Result);
+    let mut lines = col()
+        .w_full()
+        .min_w(0.0)
+        .px(PAD_X)
+        .py(look.space.sm)
+        .gap(look.space.xxs);
+    if let Some(item) = item {
+        if let Some(path) = &item.path {
+            lines = lines.child(
+                text(path.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_weak)
+                    .truncate_middle(),
+            );
+        }
+        lines = lines.child(
+            MatchedText::new(item.detail.clone(), item.detail_matched.iter().cloned())
+                .font(k.ty.ui_compact)
+                .color(k.c.text_base)
+                .build(k)
+                .w_full(),
+        );
+    }
+    let scrolled = item.map_or_else(String::new, |item| escape(&item.id));
+    col()
+        .key(format!("{}-details", cx.key))
+        .role("region")
+        .label(name.to_owned())
+        .w_full()
+        .h(DETAILS_HEIGHT)
+        .child(rule(k.c.border_base))
+        .child(
+            col()
+                .key(format!("{}-details-{scrolled}", cx.key))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(lines),
+        )
 }
 
 /// A 1 pt rule across the panel.
@@ -437,9 +539,13 @@ impl<S: 'static> Rows<S> {
         }
         // The memo follows the result, not its place, so a row a batch moves isn't built again.
         let memo = format!("{}-result-{}", self.key, item.id);
-        rune::memo::memo_with_hash(memo, h.finish(), || {
-            let pic = thumb.map(|(store, _, key)| store.thumb(key));
-            result_row(self, item, active, pic.as_ref(), &state.handler)
+        rune::memo::memo_with_hash(memo, h.finish(), || match item.kind {
+            RowKind::Heading { progress } => heading_row(self, item, progress),
+            RowKind::Note => note_row(self, item),
+            RowKind::Result | RowKind::Action => {
+                let pic = thumb.map(|(store, _, key)| store.thumb(key));
+                result_row(self, item, active, pic.as_ref(), &state.handler)
+            }
         })
     }
 }
@@ -618,8 +724,7 @@ fn result_row<S: 'static>(
         .child(rule(k.c.border_muted));
     col()
         .role("option")
-        // Strata names a row by its full path.
-        .label(item.access.clone().unwrap_or_else(|| item.detail.clone()))
+        .label(row_name(item))
         .focus_selected(active)
         .w_full()
         .h(look.row.palette)
@@ -628,6 +733,93 @@ fn result_row<S: 'static>(
         // `Menu` / `Shift+F10` from the focused search field's text-editing menu.
         .on_press_tx(move |s, tx| press_opt(s, tx))
         .child(pressable)
+}
+
+/// A row's accessible name, unless it sets its own: a result's detail (Strata names a result by
+/// its full path), or the label then the detail of any other row.
+fn row_name(item: &PaletteItem) -> String {
+    if let Some(name) = &item.access {
+        return name.clone();
+    }
+    match item.kind {
+        RowKind::Result => item.detail.clone(),
+        _ if item.detail.is_empty() => item.label.clone(),
+        _ => format!("{}, {}", item.label, item.detail),
+    }
+}
+
+/// A group's heading: its label, its detail at the end, and its progress track while it fills.
+/// An option that can't be chosen, so assistive technology reads it in the list's order.
+fn heading_row<S>(rows: &Rows<S>, item: &PaletteItem, progress: Option<f32>) -> El {
+    let look = &rows.look;
+    let k = &look.kit;
+    let label_font = TextStyle {
+        weight: k.ty.ui_medium.weight,
+        ..k.ty.small
+    };
+    let line = row()
+        .w_full()
+        .min_w(0.0)
+        .grow(1.0)
+        .px(PAD_X)
+        .gap(look.space.sm)
+        .items_center()
+        .child(
+            text(item.label.clone())
+                .font(label_font)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(el().grow(1.0))
+        .child(
+            text(item.detail.clone())
+                .font(k.ty.small)
+                .color(k.c.text_weak)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    let track = match progress {
+        Some(done) => {
+            let done = if done.is_finite() {
+                done.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            row()
+                .key(format!("{}-progress-{}", rows.key, escape(&item.id)))
+                .w_full()
+                .h(TRACK)
+                .fill(k.c.border_muted)
+                .child(el().h_full().grow(done).fill(k.c.icon_accent))
+                .child(el().h_full().grow(1.0 - done))
+        }
+        None => el().w_full().h(TRACK),
+    };
+    col()
+        .role("option")
+        .label(row_name(item))
+        .disabled(true)
+        .w_full()
+        .h(HEADING_HEIGHT)
+        .fill(k.c.surface_weak)
+        .child(line)
+        .child(track)
+}
+
+/// A line that only informs: a result's look, with nothing to press.
+fn note_row<S>(rows: &Rows<S>, item: &PaletteItem) -> El {
+    let k = &rows.look.kit;
+    col()
+        .role("option")
+        .label(row_name(item))
+        .disabled(true)
+        .w_full()
+        .h(rows.look.row.palette)
+        .child(row_content(rows, item, false, None))
+        .child(rule(k.c.border_muted))
 }
 
 fn escape(id: &str) -> String {
@@ -719,6 +911,11 @@ fn hash_item(item: &PaletteItem, h: &mut impl Hasher) {
     item.thumb.hash(h);
     item.badge.hash(h);
     item.access.hash(h);
+    item.path.hash(h);
+    match item.kind {
+        RowKind::Heading { progress } => (2u8, progress.map(f32::to_bits)).hash(h),
+        kind => (kind == RowKind::Action, kind == RowKind::Note).hash(h),
+    }
 }
 
 /// Everything in the look a row reads, as a memo version.

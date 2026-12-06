@@ -32,7 +32,7 @@ fn status_of(files: u64) -> String {
     let status = ContentStatus {
         state: "idle".to_owned(),
         indexed_files: files,
-        roots: Vec::new(),
+        ..ContentStatus::default()
     };
     crate::palette::content_status_line(&Ok(status))
 }
