@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use rune::Tx;
 use strata_components::{
     contract::ThumbKey,
-    search_palette::{Answer, Hint, IdleText, PaletteItem, PaletteMode, PaletteQuery},
+    search_palette::{Answer, Hint, IdleText, PaletteItem, PaletteMode, PaletteQuery, RowKind},
 };
-use strata_core::i18n::{count, tr};
+use strata_core::i18n::{count, integer, tr};
 use strata_desktop::{
     keys::{
         Keys,
@@ -16,7 +19,10 @@ use strata_desktop::{
     },
     settings::Preferences,
 };
-use strata_fs::services::{SearchItem, SearchLimits};
+use strata_fs::{
+    adapters::mount_watch,
+    services::{SearchItem, SearchLimits},
+};
 use strata_kit::icons::IconName;
 
 use crate::{
@@ -93,6 +99,16 @@ pub(super) fn hints(chooser: bool) -> Vec<Hint> {
     ]
 }
 
+/// The folder's first results shown until the user asks for all of them.
+const FOLDER_ROWS: usize = 8;
+
+/// The heading over the folder's results.
+const HERE: &str = ":here";
+/// The action that shows all of the folder's results.
+const MORE: &str = ":more";
+/// The heading over results outside the folder.
+const ELSEWHERE: &str = ":elsewhere";
+
 /// Search scope, visibility, and limits snapshotted when Ctrl+K opens.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Snapshot {
@@ -100,6 +116,63 @@ pub(super) struct Snapshot {
     exclusions: Vec<String>,
     show_hidden: bool,
     limits: SearchLimits,
+    /// The folder the active column lists, whose results come first.
+    folder: Option<Folder>,
+}
+
+/// A folder, as the column lists it and as it resolves (through symbolic links), so results
+/// the search found under either path count as in it.
+#[derive(Clone, Debug)]
+struct Folder {
+    listed: PathBuf,
+    resolved: Option<PathBuf>,
+}
+
+impl Folder {
+    /// The folder the active column lists, when it is a local path.
+    fn listed(app: &App) -> Option<Self> {
+        let depth = crate::tenxer::focused_listing_depth(app)?;
+        let location = app.browser.location_at(depth)?;
+        let listed = location.native_path()?.to_path_buf();
+        // A share can answer slowly, if at all: it keeps the path it is listed at.
+        let resolved = match mount_watch::latest().is_remote_share(&listed) {
+            true => None,
+            false => std::fs::canonicalize(&listed).ok(),
+        };
+        let resolved = resolved.filter(|resolved| *resolved != listed);
+        Some(Self { listed, resolved })
+    }
+
+    /// Whether `path` lies inside the folder (not the folder itself).
+    fn holds(&self, path: &Path) -> bool {
+        let inside = |folder: &Path| path != folder && path.starts_with(folder);
+        inside(&self.listed) || self.resolved.as_deref().is_some_and(inside)
+    }
+
+    fn name(&self) -> String {
+        let name = self.listed.file_name().unwrap_or(self.listed.as_os_str());
+        name.to_string_lossy().into_owned()
+    }
+}
+
+/// The search's last answer for the query the field holds, which the folder's results lead.
+#[derive(Default)]
+pub(super) struct Here {
+    last: Option<Shown>,
+    /// The query that shows all of the folder's results.
+    expanded: u64,
+}
+
+struct Shown {
+    generation: u64,
+    items: Vec<SearchItem>,
+    done: bool,
+    partial: Option<String>,
+}
+
+/// Forgets the search's last answer.
+pub(super) fn stop(app: &mut App) {
+    app.palette.here.last = None;
 }
 
 impl Snapshot {
@@ -110,6 +183,7 @@ impl Snapshot {
             exclusions: preferences.search_exclusions.clone(),
             show_hidden: app.browser.preferences().show_hidden,
             limits: limits(preferences),
+            folder: Folder::listed(app),
         }
     }
 
@@ -137,6 +211,7 @@ pub(super) fn asked(app: &mut App, query: &PaletteQuery) {
         later.then(move |app: &mut App, tx: &mut Tx| delivered(app, batch, tx));
     };
     let text = query.text.trim();
+    stop(app);
     if text.is_empty() {
         super::thumbs::clear(app);
         app.palette.session.prepare(input, limits, deliver);
@@ -156,30 +231,100 @@ fn delivered(app: &mut App, batch: Batch, tx: &mut Tx) -> bool {
     } else {
         (batch.items, false)
     };
-    let generation = app.palette.asked;
-    app.palette.found = found.iter().map(|item| (id(item), item.clone())).collect();
-    super::thumbs::replace(app, &found, generation);
-    let preferences = shell::preferences(app);
-    let items = found
-        .iter()
-        .enumerate()
-        .map(|(index, found)| {
-            item_with_thumb(found, app.palette.thumbs.thumbnail_at(index), preferences)
-        })
-        .collect();
-    let palette = &mut app.palette;
-    let mut answer = Answer::new(palette.asked, items);
-    if !batch.indexing && !extended {
-        answer = answer.done();
-    }
-    if batch.coverage.is_partial() {
-        answer = answer.partial(batch.coverage.message());
-    }
-    let changed = palette.state.deliver(answer, tx).changed;
+    app.palette.here.last = Some(Shown {
+        generation: app.palette.asked,
+        items: found,
+        done: !batch.indexing && !extended,
+        partial: batch
+            .coverage
+            .is_partial()
+            .then(|| batch.coverage.message()),
+    });
+    let changed = show(app, tx);
     if changed {
         tx.wake_after(Duration::ZERO);
     }
     changed
+}
+
+/// "Show N more" chosen: the folder's other results show.
+pub(super) fn act(app: &mut App, id: &str, tx: &mut Tx) {
+    if id == MORE {
+        app.palette.here.expanded = app.palette.asked;
+        show(app, tx);
+    }
+}
+
+/// The search's last answer: results in the folder first, under its heading, then the rest
+/// under theirs; or every result as ranked, when none lies in the folder.
+fn show(app: &mut App, tx: &mut Tx) -> bool {
+    let generation = app.palette.asked;
+    let here = &app.palette.here;
+    let Some(last) = here
+        .last
+        .as_ref()
+        .filter(|last| last.generation == generation)
+    else {
+        return false;
+    };
+    let folder = app.palette.search.folder.as_ref();
+    let (inside, outside): (Vec<&SearchItem>, Vec<&SearchItem>) = match folder {
+        Some(folder) => last.items.iter().partition(|item| folder.holds(&item.path)),
+        None => (Vec::new(), last.items.iter().collect()),
+    };
+    let mut results: Vec<&SearchItem> = Vec::with_capacity(last.items.len());
+    // The rows around results, by the result they go before.
+    let mut around: Vec<(usize, PaletteItem)> = Vec::new();
+    if let (Some(folder), false) = (folder, inside.is_empty()) {
+        let label = rust_i18n::t!("In %{folder}", folder = folder.name());
+        around.push((0, PaletteItem::heading(HERE, label, "")));
+        let cut = match here.expanded == generation {
+            true => inside.len(),
+            false => inside.len().min(FOLDER_ROWS),
+        };
+        results.extend(inside[..cut].iter().copied());
+        if cut < inside.len() {
+            let more = integer((inside.len() - cut) as u64);
+            let row = PaletteItem::new(MORE, rust_i18n::t!("Show %{count} more", count = more), "")
+                .kind(RowKind::Action)
+                .icon(IconName::Down)
+                .icon_key(IconName::Down.id());
+            around.push((cut, row));
+        }
+        if !outside.is_empty() {
+            around.push((cut, PaletteItem::heading(ELSEWHERE, tr("Elsewhere"), "")));
+        }
+        results.extend(outside);
+    } else {
+        results.extend(last.items.iter());
+    }
+    let (done, partial) = (last.done, last.partial.clone());
+    let found: Vec<SearchItem> = results.into_iter().cloned().collect();
+    app.palette.found = found.iter().map(|item| (id(item), item.clone())).collect();
+    super::thumbs::replace(app, &found, generation);
+    let preferences = shell::preferences(app);
+    let mut around = around.into_iter().peekable();
+    let mut items = Vec::with_capacity(found.len() + around.len());
+    for (index, result) in found.iter().enumerate() {
+        while let Some((_, row)) = around.next_if(|(at, _)| *at == index) {
+            items.push(row);
+        }
+        let thumb = app.palette.thumbs.thumbnail_at(index);
+        items.push(item_with_thumb(result, thumb, preferences));
+    }
+    items.extend(around.map(|(_, row)| row));
+    // The rows in view keep their place, but the results among them may have moved.
+    let rows = app.palette.visible_rows.clone();
+    let range = super::results_before(&items, rows.start)..super::results_before(&items, rows.end);
+    let _ = app.palette.thumbs.see(range);
+    let mut answer = Answer::new(generation, items);
+    if done {
+        answer = answer.done();
+    }
+    if let Some(partial) = partial {
+        answer = answer.partial(partial);
+    }
+    app.palette.state.deliver(answer, tx).changed
 }
 
 pub(super) fn id(item: &SearchItem) -> String {

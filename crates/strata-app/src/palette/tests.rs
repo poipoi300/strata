@@ -3422,3 +3422,101 @@ fn an_alias_that_keeps_moving_is_asked_about_at_the_consent_rows_pace() {
         },
     );
 }
+
+#[test]
+fn ctrl_k_lists_names_in_the_folder_first_with_their_thumbnails() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "ctrl_k_lists_names_in_the_folder_first_with_their_thumbnails",
+        |mut h| {
+            let _fixture = ready(&mut h);
+            let home = crate::launch::home_directory();
+            let grouped = home.join("grouped");
+            std::fs::create_dir_all(&grouped).unwrap();
+            let png = test_png();
+            let pictures: Vec<_> = (0..10)
+                .map(|n| grouped.join(format!("pairing-{n}.png")))
+                .collect();
+            let away = home.join("pairing-away.png");
+            for picture in pictures.iter().chain([&away]) {
+                std::fs::write(picture, &png).unwrap();
+                seed_thumb(picture, &png);
+            }
+            std::os::unix::fs::symlink(&grouped, home.join("alias")).unwrap();
+            set_thumbs(&mut h, true);
+            let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+            let open = |h: &mut Offscreen, folder: &std::path::Path| {
+                let at = Location::local(folder);
+                h.app().open(at.clone());
+                assert!(h.run_until(PATIENCE, |h| {
+                    let browser = h.app().browser();
+                    browser.active_depth().and_then(|d| browser.location_at(d)) == Some(at.clone())
+                        && h.app().columns.listed(0)
+                }));
+            };
+            // Each result row's thumbnail is its own file's, wherever the headings put it.
+            let own_thumbnails = |h: &Offscreen| {
+                let palette = &h.app().palette;
+                let items = palette.state.items();
+                items.iter().enumerate().all(|(row, item)| {
+                    item.kind != RowKind::Result || {
+                        let at = super::results_before(items, row);
+                        palette.thumbs.name_at(at) == Some(item.label.as_str())
+                            && item.thumb == palette.thumbs.thumbnail_at(at)
+                            && item.thumb.is_some()
+                    }
+                })
+            };
+
+            // 1. The folder's first eight results come first, then "Show 2 more", then the
+            // rest under their own heading.
+            open(&mut h, &grouped);
+            query(&mut h, "pairing-");
+            let rows = ids(&h);
+            assert_eq!(rows[0], ":here");
+            assert_eq!(&rows[9..], [":more", ":elsewhere", &*path(&away)]);
+            let shown: std::collections::BTreeSet<_> = rows[1..9].iter().cloned().collect();
+            assert!(
+                shown
+                    .iter()
+                    .all(|id| pictures.iter().any(|p| path(p) == *id))
+            );
+            assert_eq!(shown.len(), 8);
+            assert!(own_thumbnails(&h));
+            let elsewhere = rows.iter().position(|id| *id == path(&away)).unwrap();
+            let key = h.app().palette.state.items()[elsewhere].thumb.unwrap();
+            wait_ready(&mut h, key);
+            assert!(h.run_until(PATIENCE, |h| has_thumb(h, elsewhere) && has_thumb(h, 1)));
+
+            // 2. "Show 2 more" shows the folder's other results, and the palette stays; the
+            // rows that moved keep their own thumbnails.
+            for _ in 0..8 {
+                press(&mut h, Key::Down, Mods::default());
+            }
+            press(&mut h, Key::Enter, Mods::default());
+            assert!(h.app().palette.state.is_open());
+            assert!(h.run_until(PATIENCE, |h| {
+                let rows = ids(h);
+                rows.len() == 13 && rows[11] == ":elsewhere"
+            }));
+            assert!(own_thumbnails(&h));
+            assert!(h.run_until(PATIENCE, |h| has_thumb(h, 12)));
+            close_k(&mut h);
+
+            // 3. Through a symbolic link, the folder's results still come first.
+            open(&mut h, &home.join("alias"));
+            query(&mut h, "pairing-");
+            assert_eq!(ids(&h)[0], ":here");
+            close_k(&mut h);
+
+            // 4. Nothing in the folder matching: results show as ranked, without headings.
+            open(&mut h, &grouped);
+            query(&mut h, "pairing-away");
+            assert_eq!(ids(&h), [path(&away)]);
+            close_k(&mut h);
+            searched(&mut h, "nav-", 3);
+            assert!(ids(&h).iter().all(|id| !id.starts_with(':')));
+        },
+    );
+}

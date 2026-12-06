@@ -96,6 +96,12 @@ impl Thumbs {
             .flatten()
     }
 
+    /// The name of the result at `index`, whose thumbnail [`Thumbs::thumbnail_at`] gives.
+    #[cfg(test)]
+    pub(super) fn name_at(&self, index: usize) -> Option<&str> {
+        (index < self.rows.len()).then(|| self.rows.entry(index).name)
+    }
+
     pub(super) fn entry(&self, id: EntryId) -> Option<&FileEntry> {
         self.entries.get(&id)
     }
