@@ -3554,17 +3554,26 @@ fn ctrl_k_lists_names_in_the_folder_first_with_their_thumbnails() {
             assert_eq!(highlighted(&h), Some(path(&away)));
             close_k(&mut h);
 
-            // 5. Through a symbolic link, the folder's results still come first.
+            // 5. Through a symbolic link, the folder's results still come first; a lookup
+            // from an earlier Ctrl+K never regroups them.
             open(&mut h, &home.join("alias"));
             query(&mut h, "pairing-");
             assert!(h.run_until(PATIENCE, |h| ids(h)[0] == ":here"));
+            let resolved = std::fs::canonicalize(&grouped).unwrap();
+            assert_eq!(super::search::resolved(h.app()), Some(resolved.as_path()));
+            let home_too = home.clone();
+            h.runtime().update(move |a, tx| {
+                super::search::looked_up(a, 0, Some(home_too), tx);
+            });
+            assert_eq!(super::search::resolved(h.app()), Some(resolved.as_path()));
+            assert_eq!(ids(&h)[0], ":here");
             close_k(&mut h);
 
             // 6. A link to a folder above is not in the folder it leads to.
             open(&mut h, &back);
             open_k(&mut h);
-            assert!(h.run_until(PATIENCE, |h| super::search::resolved(h.app()).is_some()));
             type_q(&mut h, "back");
+            assert!(h.run_until(PATIENCE, |h| super::search::resolved(h.app()).is_some()));
             settle(&mut h, None);
             assert_eq!(ids(&h), [path(&back)]);
             close_k(&mut h);

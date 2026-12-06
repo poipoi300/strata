@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use rune::Tx;
-use strata_components::{
-    contract::ThumbKey,
-    search_palette::{Answer, Hint, IdleText, PaletteItem, PaletteMode, PaletteQuery, RowKind},
+use strata_components::search_palette::{
+    Answer, Hint, IdleText, PaletteItem, PaletteMode, PaletteQuery, RowKind,
 };
 use strata_core::i18n::{count, integer, tr};
 use strata_desktop::{
@@ -126,6 +126,18 @@ pub(super) struct Snapshot {
 struct Folder {
     listed: PathBuf,
     resolved: Option<PathBuf>,
+    /// The Ctrl+K opening the folder was captured for, which its lookup answers.
+    opening: u64,
+    /// Its lookup has been sent.
+    looked_up: bool,
+}
+
+thread_local! {
+    /// Ctrl+K openings so far, in every window.
+    static OPENINGS: Cell<u64> = const { Cell::new(0) };
+    /// A folder's lookup is on its way. One runs at a time: a lookup through a share that
+    /// stopped answering never returns, and holds a thread of GIO's shared pool.
+    static LOOKING_UP: Cell<bool> = const { Cell::new(false) };
 }
 
 impl Folder {
@@ -134,9 +146,13 @@ impl Folder {
         let depth = crate::tenxer::focused_listing_depth(app)?;
         let location = app.browser.location_at(depth)?;
         let listed = location.native_path()?.to_path_buf();
+        let opening = OPENINGS.get() + 1;
+        OPENINGS.set(opening);
         Some(Self {
             listed,
             resolved: None,
+            opening,
+            looked_up: false,
         })
     }
 
@@ -172,16 +188,22 @@ pub(super) fn stop(app: &mut App) {
     app.palette.here.last = None;
 }
 
-/// Reads where the folder Ctrl+K opened over resolves, off the UI thread: a symbolic link can
-/// lead onto a share that answers slowly, if at all. Its results regroup when that arrives.
-pub(super) fn resolve(app: &mut App) {
-    let Some(folder) = app.palette.search.folder.as_ref() else {
+/// Reads where the folder Ctrl+K opened over resolves, off the UI thread, once a name search
+/// needs it: a symbolic link can lead onto a share that answers slowly, if at all. While
+/// another folder's lookup runs, this one waits for it to end or for the next query.
+fn resolve(app: &mut App) {
+    let Some(folder) = app.palette.search.folder.as_mut() else {
         return;
     };
-    let listed = folder.listed.clone();
+    if folder.looked_up || LOOKING_UP.get() {
+        return;
+    }
+    folder.looked_up = true;
+    let (listed, opening) = (folder.listed.clone(), folder.opening);
     if mount_watch::latest().is_remote_share(&listed) {
         return;
     }
+    LOOKING_UP.set(true);
     let later = app.palette.later.clone();
     glib::MainContext::default().spawn_local(async move {
         let asked = listed.clone();
@@ -190,22 +212,38 @@ pub(super) fn resolve(app: &mut App) {
             .ok()
             .flatten()
             .filter(|resolved| *resolved != listed);
-        later.then(move |app: &mut App, tx: &mut Tx| {
-            let Some(folder) = app.palette.search.folder.as_mut() else {
-                return false;
-            };
-            if folder.listed != listed || resolved.is_none() {
-                return false;
-            }
-            folder.resolved = resolved;
-            let changed = show(app, tx);
-            if changed {
-                tx.wake_after(Duration::ZERO);
-            }
-            changed
-        });
+        LOOKING_UP.set(false);
+        later.then(move |app: &mut App, tx: &mut Tx| looked_up(app, opening, resolved, tx));
         crate::host::queues::wake_pending();
     });
+}
+
+/// Opening `opening`'s folder resolves to `resolved`: its results regroup. An older opening's
+/// answer is dropped, and the current one's lookup, if it waited, is sent.
+pub(super) fn looked_up(
+    app: &mut App,
+    opening: u64,
+    resolved: Option<PathBuf>,
+    tx: &mut Tx,
+) -> bool {
+    let Some(folder) = app.palette.search.folder.as_mut() else {
+        return false;
+    };
+    if folder.opening != opening {
+        if app.palette.here.last.is_some() {
+            resolve(app);
+        }
+        return false;
+    }
+    if resolved.is_none() {
+        return false;
+    }
+    folder.resolved = resolved;
+    let changed = show(app, tx);
+    if changed {
+        tx.wake_after(Duration::ZERO);
+    }
+    changed
 }
 
 impl Snapshot {
@@ -251,6 +289,7 @@ pub(super) fn asked(app: &mut App, query: &PaletteQuery) {
         app.palette.session.expect("");
         return;
     }
+    resolve(app);
     app.palette.session.update(input, text, limits, deliver);
 }
 
@@ -365,7 +404,7 @@ fn show(app: &mut App, tx: &mut Tx) -> bool {
         while let Some((_, row)) = around.next_if(|(at, _)| *at == index) {
             items.push(row);
         }
-        items.push(item_with_thumb(result, None, preferences));
+        items.push(item(result, preferences));
     }
     items.extend(around.map(|(_, row)| row));
     // The rows in view keep their place, but the results among them may have moved.
@@ -400,14 +439,6 @@ pub(super) fn id(item: &SearchItem) -> String {
 
 /// `result_row`: the name over the full path, which names the row; no characters marked.
 pub(super) fn item(found: &SearchItem, preferences: &Preferences) -> PaletteItem {
-    item_with_thumb(found, None, preferences)
-}
-
-fn item_with_thumb(
-    found: &SearchItem,
-    thumb: Option<ThumbKey>,
-    preferences: &Preferences,
-) -> PaletteItem {
     let icon = match found.is_directory {
         true => IconName::Folder,
         false => IconName::File,
@@ -418,13 +449,9 @@ fn item_with_thumb(
     };
     let (color, glyph) = path_customization(preferences, &found.path);
     let path = id(found);
-    let built = PaletteItem::new(path.clone(), found.name.clone(), path)
+    PaletteItem::new(path.clone(), found.name.clone(), path)
         .icon(icon)
         .icon_key(icon_key)
         .maybe_color(color)
-        .maybe_glyph(glyph.map(SavedGlyph::into_owned_glyph));
-    match thumb {
-        Some(key) => built.thumb(key),
-        None => built,
-    }
+        .maybe_glyph(glyph.map(SavedGlyph::into_owned_glyph))
 }

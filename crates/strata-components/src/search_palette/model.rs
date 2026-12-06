@@ -259,12 +259,15 @@ impl Model {
     }
 
     /// Highlights the result `id` (a right-click on its row).
+    /// The user chose result `id` (a right-click): it keeps the highlight as answers arrive,
+    /// as a row reached with the keys does.
     pub fn highlight_id(&mut self, id: &str) -> Option<usize> {
         let i = self.shown.iter().position(|it| it.id == id)?;
         if !selectable(&self.shown, i) {
             return None;
         }
         self.highlighted = Some(i);
+        self.navigated = true;
         Some(i)
     }
 

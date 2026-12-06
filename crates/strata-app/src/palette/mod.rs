@@ -340,7 +340,6 @@ fn toggle(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
         }
         leave_location_edit(app, tx);
         app.palette.search = search::Snapshot::capture(app);
-        search::resolve(app);
         app.palette.contents_open = switchable(app) && shell::preferences(app).search_contents;
         if app.palette.contents_open {
             contents::opened(app);
