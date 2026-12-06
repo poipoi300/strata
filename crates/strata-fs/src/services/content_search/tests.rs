@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{
     ContentError, ContentEstimate, ContentIndex, ContentMode, ContentPlace, IndexRun, Indexed,
-    Snippet, parse_snippet,
+    Removed, Snippet, parse_snippet,
 };
 
 /// A daemon on `socket` that answers `replies` in turn, returning each request it read.
@@ -146,8 +146,9 @@ fn folders_index_with_progress_and_searches_keep_to_a_folder() {
         &socket,
         vec![
             ok(
-                json!({"counts": {"pdf": 2}, "total_files": 2, "total_bytes": 900,
-                "pending_files": 1, "pending_bytes": 400, "estimated_seconds": 0.5}),
+                json!({"roots": ["/srv/vault"], "counts": {"pdf": 2}, "total_files": 2,
+                "total_bytes": 900, "pending_files": 1, "pending_bytes": 400,
+                "estimated_seconds": 0.5}),
             ),
             // A daemon too old to say what is pending.
             ok(json!({"counts": {"pdf": 2}, "total_files": 2, "total_bytes": 900})),
@@ -163,19 +164,26 @@ fn folders_index_with_progress_and_searches_keep_to_a_folder() {
             ok(json!({"mode": "fts", "hits": []})),
             ok(json!({"state": "paused"})),
             ok(json!({"root_path": "/srv/vault"})),
+            json!({"protocol_version": 1, "ok": false,
+                "error": {"code": "busy", "message": "a request covers /srv/vault"}}),
+            json!({"protocol_version": 1, "ok": false,
+                "error": {"code": "invalid_request", "message": "not a folder"}}),
         ],
     );
     let index = ContentIndex::at(&socket);
     let vault = std::path::Path::new("/srv/vault");
 
     let pending = ContentEstimate {
+        roots: vec![vault.into()],
         total_files: 2,
         total_bytes: 900,
         pending_files: 1,
         pending_bytes: 400,
     };
-    assert_eq!(index.estimate(vault), Ok(pending));
+    assert_eq!(index.estimate(vault), Ok(pending.clone()));
+    // A daemon too old to say what is pending, or what it resolved.
     let all = ContentEstimate {
+        roots: Vec::new(),
         pending_files: 2,
         pending_bytes: 900,
         ..pending
@@ -207,7 +215,13 @@ fn folders_index_with_progress_and_searches_keep_to_a_folder() {
         Ok(Vec::new())
     );
     assert_eq!(index.pause(), Ok(()));
-    assert_eq!(index.remove_folder(vault), Ok(()));
+    assert_eq!(index.remove_folder(vault), Ok(Removed::Done));
+    // A request covers the folder: kept, which is no failure.
+    assert_eq!(index.remove_folder(vault), Ok(Removed::Busy));
+    assert!(matches!(
+        index.remove_folder(vault),
+        Err(ContentError::Failed(detail)) if detail.contains("not a folder")
+    ));
 
     let heard = served.join().expect("the daemon");
     let folder = json!(["/srv/vault"]);
@@ -270,7 +284,7 @@ fn a_folder_that_is_not_utf8_is_never_sent() {
     let failed = |result: Result<(), ContentError>| matches!(result, Err(ContentError::Failed(_)));
     assert!(failed(index.estimate(folder).map(drop)));
     assert!(failed(index.index(folder).map(drop)));
-    assert!(failed(index.remove_folder(folder)));
+    assert!(failed(index.remove_folder(folder).map(drop)));
     assert!(failed(
         index
             .search("fox", ContentMode::Exact, 20, Some(folder))

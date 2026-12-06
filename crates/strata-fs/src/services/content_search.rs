@@ -125,13 +125,25 @@ pub struct IndexRun {
 }
 
 /// What a folder holds for the index, and what of it isn't indexed yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContentEstimate {
+    /// The folders counted, as the daemon resolved them (symbolic links followed), in the
+    /// order asked; none from a daemon too old to say.
+    pub roots: Vec<PathBuf>,
     pub total_files: u64,
     pub total_bytes: u64,
     /// New or changed files: what indexing the folder would process now.
     pub pending_files: u64,
     pub pending_bytes: u64,
+}
+
+/// How a request to forget a folder ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removed {
+    /// The daemon forgot the folder.
+    Done,
+    /// A running or paused request covers the folder: the daemon kept it.
+    Busy,
 }
 
 /// How an `index_folders` request ended.
@@ -247,14 +259,23 @@ impl ContentIndex {
         Ok(())
     }
 
-    /// Forgets `folder`: the daemon drops what it indexed there. It refuses (`busy`) while a
-    /// running or paused request covers `folder`.
-    pub fn remove_folder(&self, folder: &Path) -> Result<(), ContentError> {
+    /// Forgets `folder`: the daemon drops what it indexed there. It refuses while a running or
+    /// paused request covers `folder` ([`Removed::Busy`]).
+    pub fn remove_folder(&self, folder: &Path) -> Result<Removed, ContentError> {
         let request = Request::RemoveRoot {
             root: wire_path(folder)?,
         };
-        let _: serde::de::IgnoredAny = self.ask(&request, CONTROL_TIMEOUT)?;
-        Ok(())
+        let reply = self.exchange(&request, CONTROL_TIMEOUT)?;
+        let refused = serde_json::from_str::<Envelope>(&reply)
+            .ok()
+            .filter(|envelope| !envelope.ok)
+            .and_then(|envelope| envelope.error)
+            .is_some_and(|error| error.code == "busy");
+        if refused {
+            return Ok(Removed::Busy);
+        }
+        let _: serde::de::IgnoredAny = decode(&reply)?;
+        Ok(Removed::Done)
     }
 
     fn ask<T: for<'de> Deserialize<'de>>(
@@ -262,6 +283,11 @@ impl ContentIndex {
         request: &Request<'_>,
         timeout: Duration,
     ) -> Result<T, ContentError> {
+        decode(&self.exchange(request, timeout)?)
+    }
+
+    /// Sends `request` and reads the daemon's reply line, whatever it says.
+    fn exchange(&self, request: &Request<'_>, timeout: Duration) -> Result<String, ContentError> {
         let socket = self.socket.display();
         let mut stream = UnixStream::connect(&self.socket)
             .map_err(|error| ContentError::Offline(format!("{socket}: {error}")))?;
@@ -283,7 +309,7 @@ impl ContentIndex {
                 "media-index closed the connection without replying".to_owned(),
             ));
         }
-        decode(&reply)
+        Ok(reply)
     }
 }
 
@@ -490,6 +516,8 @@ struct WireBackend {
 #[derive(Deserialize)]
 struct EstimateReply {
     #[serde(default)]
+    roots: Vec<PathBuf>,
+    #[serde(default)]
     total_files: u64,
     #[serde(default)]
     total_bytes: u64,
@@ -501,6 +529,7 @@ impl EstimateReply {
     /// A daemon too old to say what is pending has it all pending.
     fn into_estimate(self) -> ContentEstimate {
         ContentEstimate {
+            roots: self.roots,
             total_files: self.total_files,
             total_bytes: self.total_bytes,
             pending_files: self.pending_files.unwrap_or(self.total_files),

@@ -246,7 +246,7 @@ pub(super) fn remove(app: &mut App, id: &str) {
     let Some(folder) = folder(app, id) else {
         return;
     };
-    ask(app, move |index| index.remove_folder(&folder));
+    ask(app, move |index| index.remove_folder(&folder).map(drop));
 }
 
 /// Asks the daemon `asked` off the UI thread, then reads the details again.
