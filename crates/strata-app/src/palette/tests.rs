@@ -509,7 +509,7 @@ fn search_palette_thumbnails_preferences_scroll_cancellation_and_worn_race() {
             h.runtime().update(move |a, _| {
                 let _ = a.window.thumbnails_mut().set_enabled(true);
                 let g = a.palette.asked;
-                super::thumbs::replace(a, &[b_item], g);
+                super::thumbs::replace(a, &[b_item], g, 0..0);
             });
             let bk2 = h.app().palette.thumbs.thumbnail_at(0).unwrap();
             wait_ready(&mut h, bk2);
@@ -3419,6 +3419,219 @@ fn an_alias_that_keeps_moving_is_asked_about_at_the_consent_rows_pace() {
             // Once the alias stays, the request starts.
             spec.with(|d| d.moving = None);
             assert!(h.run_until(PATIENCE, |_| jobs(&spec) == [(1, "running")]));
+        },
+    );
+}
+
+#[test]
+fn ctrl_k_lists_names_in_the_folder_first_with_their_thumbnails() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "ctrl_k_lists_names_in_the_folder_first_with_their_thumbnails",
+        |mut h| {
+            use strata_fs::services::SearchItem;
+
+            let home = crate::launch::home_directory();
+            let grouped = home.join("grouped");
+            std::fs::create_dir_all(&grouped).unwrap();
+            let png = test_png();
+            let pictures: Vec<_> = (0..10)
+                .map(|n| grouped.join(format!("pairing-{n}.png")))
+                .collect();
+            let away = home.join("pairing-away.png");
+            for picture in pictures.iter().chain([&away]) {
+                std::fs::write(picture, &png).unwrap();
+                seed_thumb(picture, &png);
+            }
+            std::os::unix::fs::symlink(&grouped, home.join("alias")).unwrap();
+            let back = grouped.join("back");
+            std::os::unix::fs::symlink(&home, &back).unwrap();
+            set_thumbs(&mut h, true);
+            let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+            let open = |h: &mut Offscreen, folder: &std::path::Path| {
+                let at = Location::local(folder);
+                h.app().open(at.clone());
+                assert!(h.run_until(PATIENCE, |h| {
+                    let browser = h.app().browser();
+                    browser.active_depth().and_then(|d| browser.location_at(d)) == Some(at.clone())
+                        && h.app().columns.listed(0)
+                }));
+            };
+            // Each result row's thumbnail is its own file's, wherever the headings put it.
+            let own_thumbnails = |h: &Offscreen| {
+                let palette = &h.app().palette;
+                let items = palette.state.items();
+                items.iter().enumerate().all(|(row, item)| {
+                    item.kind != RowKind::Result || {
+                        let at = super::results_before(items, row);
+                        palette.thumbs.name_at(at) == Some(item.label.as_str())
+                            && item.thumb == palette.thumbs.thumbnail_at(at)
+                            && item.thumb.is_some()
+                    }
+                })
+            };
+
+            // 1. The folder's first eight results come first, then "Show 2 more", then the
+            // rest under their own heading.
+            open(&mut h, &grouped);
+            query(&mut h, "pairing-");
+            let rows = ids(&h);
+            assert_eq!(rows[0], ":here");
+            assert_eq!(&rows[9..], [":more", ":elsewhere", &*path(&away)]);
+            let shown: std::collections::BTreeSet<_> = rows[1..9].iter().cloned().collect();
+            assert!(
+                shown
+                    .iter()
+                    .all(|id| pictures.iter().any(|p| path(p) == *id))
+            );
+            assert_eq!(shown.len(), 8);
+            assert!(own_thumbnails(&h));
+            let elsewhere = rows.iter().position(|id| *id == path(&away)).unwrap();
+            let key = h.app().palette.state.items()[elsewhere].thumb.unwrap();
+            wait_ready(&mut h, key);
+            assert!(h.run_until(PATIENCE, |h| has_thumb(h, elsewhere) && has_thumb(h, 1)));
+
+            // 2. "Show 2 more" shows the folder's other results, and the palette stays; the
+            // rows that moved keep their own thumbnails.
+            for _ in 0..8 {
+                press(&mut h, Key::Down, Mods::default());
+            }
+            press(&mut h, Key::Enter, Mods::default());
+            assert!(h.app().palette.state.is_open());
+            assert!(h.run_until(PATIENCE, |h| {
+                let rows = ids(h);
+                rows.len() == 13 && rows[11] == ":elsewhere"
+            }));
+            assert!(own_thumbnails(&h));
+            assert!(h.run_until(PATIENCE, |h| has_thumb(h, 12)));
+            close_k(&mut h);
+
+            // 3. "Show 2 more" from the previous query's rows leaves the next one's results
+            // at eight.
+            query(&mut h, "pairing-");
+            assert_eq!(ids(&h)[9], ":more");
+            h.runtime().update(|a, tx| {
+                let polled = a.palette.state.set_query("pairing");
+                super::route(a, polled, tx);
+                super::search::act(a, ":more", tx);
+            });
+            settle(&mut h, None);
+            assert_eq!(&ids(&h)[9..], [":more", ":elsewhere", &*path(&away)]);
+            close_k(&mut h);
+
+            // 4. A batch that brings the folder's first results takes the highlight from one
+            // that had only others, unless the user chose a row.
+            let item = |p: &std::path::Path| SearchItem::for_test(p.to_path_buf(), false);
+            let outside = || vec![item(&away)];
+            let all = || {
+                pictures
+                    .iter()
+                    .chain([&away])
+                    .map(|p| item(p))
+                    .collect::<Vec<_>>()
+            };
+            let highlighted = |h: &Offscreen| {
+                let state = &h.app().palette.state;
+                state.highlighted_item().map(|item| item.id.clone())
+            };
+            query(&mut h, "pairing-");
+            h.runtime().update(|a, tx| {
+                super::search::answer(a, outside(), false, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&away)));
+            h.runtime().update(|a, tx| {
+                super::search::answer(a, all(), true, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&pictures[0])));
+            h.runtime().update(|a, tx| {
+                super::search::answer(a, outside(), false, tx);
+            });
+            press(&mut h, Key::Down, Mods::default());
+            h.runtime().update(|a, tx| {
+                super::search::answer(a, all(), true, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&away)));
+            close_k(&mut h);
+
+            // A right-click chooses a row as the keys do, but only in the answer it was on.
+            let right_click = |a: &mut App, tx: &mut Tx, id: String| {
+                let row = a
+                    .palette
+                    .state
+                    .items()
+                    .iter()
+                    .position(|item| item.id == id);
+                a.palette.state.set_highlighted(row);
+                let at = strata_components::contract::Point::new(4.0, 4.0);
+                let intent =
+                    strata_components::search_palette::PaletteIntent::ResultMenu { id, at };
+                super::heard(a, intent, tx);
+                a.palette.menu.close();
+            };
+            query(&mut h, "pairing-");
+            let away_id = path(&away);
+            h.runtime().update(move |a, tx| {
+                super::search::answer(a, outside(), false, tx);
+                right_click(a, tx, away_id);
+                super::search::answer(a, all(), true, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&away)));
+            let away_id = path(&away);
+            h.runtime().update(move |a, tx| {
+                super::search::answer(a, outside(), false, tx);
+                let polled = a.palette.state.set_query("pairing");
+                super::route(a, polled, tx);
+                right_click(a, tx, away_id);
+                super::search::answer(a, outside(), false, tx);
+                super::search::answer(a, all(), true, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&pictures[0])));
+            close_k(&mut h);
+
+            // A right-clicked row that leaves the results stops being a choice, even if it
+            // comes back.
+            let others: Vec<_> = (1..=3)
+                .map(|n| home.join(format!("pairing-other{n}.png")))
+                .collect();
+            let outsiders = move |n: usize| others[..n].iter().map(|p| item(p)).collect::<Vec<_>>();
+            let third = path(&home.join("pairing-other3.png"));
+            query(&mut h, "pairing-");
+            h.runtime().update(move |a, tx| {
+                super::search::answer(a, outsiders(3), false, tx);
+                right_click(a, tx, third);
+                super::search::answer(a, outsiders(2), false, tx);
+                let mut every = all();
+                every.extend(outsiders(3));
+                super::search::answer(a, every, true, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&pictures[0])));
+            close_k(&mut h);
+
+            // 5. Through a symbolic link, results (found at their real paths) show as ranked,
+            // as from a folder holding none of them.
+            let empty = home.join("empty");
+            std::fs::create_dir(&empty).unwrap();
+            open(&mut h, &empty);
+            query(&mut h, "pairing-");
+            let ranked = ids(&h);
+            assert_eq!(ranked.len(), 11);
+            close_k(&mut h);
+            open(&mut h, &home.join("alias"));
+            query(&mut h, "pairing-");
+            assert_eq!(ids(&h), ranked);
+            close_k(&mut h);
+
+            // 6. A link to a folder above is not in the folder it leads to.
+            open(&mut h, &back);
+            query(&mut h, "back");
+            assert_eq!(ids(&h), [path(&back)]);
+            close_k(&mut h);
+
+            // 7. Nothing in the folder matching: results show as ranked, without headings.
+            open(&mut h, &grouped);
+            query(&mut h, "pairing-away");
+            assert_eq!(ids(&h), [path(&away)]);
         },
     );
 }

@@ -96,6 +96,12 @@ impl Thumbs {
             .flatten()
     }
 
+    /// The name of the result at `index`, whose thumbnail [`Thumbs::thumbnail_at`] gives.
+    #[cfg(test)]
+    pub(super) fn name_at(&self, index: usize) -> Option<&str> {
+        (index < self.rows.len()).then(|| self.rows.entry(index).name)
+    }
+
     pub(super) fn entry(&self, id: EntryId) -> Option<&FileEntry> {
         self.entries.get(&id)
     }
@@ -124,7 +130,8 @@ fn parts(app: &mut App) -> (&mut Viewer, &mut ThumbnailStore) {
     (&mut app.palette.thumbs.viewer, app.window.thumbnails_mut())
 }
 
-pub(super) fn replace(app: &mut App, found: &[SearchItem], generation: u64) {
+/// Shows `found`'s thumbnails, `visible` (by result) among them in view.
+pub(super) fn replace(app: &mut App, found: &[SearchItem], generation: u64, visible: Range<usize>) {
     let worn = shell::worn(app).clone();
     let mut rows = Vec::with_capacity(found.len());
     let mut entries = HashMap::with_capacity(found.len());
@@ -140,6 +147,9 @@ pub(super) fn replace(app: &mut App, found: &[SearchItem], generation: u64) {
     thumbs.rows.apply(Edit::Replace(rows));
     thumbs.entries = entries;
     thumbs.synced = None;
+    if !visible.is_empty() {
+        thumbs.last_visible = visible;
+    }
 
     if found.is_empty() {
         deactivate(app);

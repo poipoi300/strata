@@ -6,7 +6,9 @@ use rune::{El, Tx};
 use strata_components::{
     context_menu::ContextMenuState,
     contract::EntryId,
-    search_palette::{By, PaletteIntent, PaletteMode, PaletteState, Polled, SearchPalette},
+    search_palette::{
+        By, PaletteIntent, PaletteItem, PaletteMode, PaletteState, Polled, RowKind, SearchPalette,
+    },
     thumbnails::Ticket,
 };
 use strata_core::model::FileEntry;
@@ -62,6 +64,10 @@ pub(crate) struct Palette {
     asked: u64,
     /// Where and how global search runs, snapshotted as Ctrl+K opens ([`search::Snapshot`]).
     search: search::Snapshot,
+    /// The search's last answer, which the folder Ctrl+K opened over leads.
+    here: search::Here,
+    /// The result list's rows in view, as it last reported them.
+    visible_rows: std::ops::Range<usize>,
     /// Each result shown, by its id: its path.
     found: HashMap<String, SearchItem>,
     /// Whether Ctrl+K searches file contents ([`contents`]) rather than names.
@@ -117,6 +123,8 @@ impl Part for Palette {
             session: Session::default(),
             asked: 0,
             search: search::Snapshot::default(),
+            here: search::Here::default(),
+            visible_rows: 0..0,
             found: HashMap::new(),
             contents_open: false,
             contents: contents::Contents::default(),
@@ -212,22 +220,27 @@ fn refresh_customizations(app: &mut App) {
         return;
     }
     let preferences = shell::preferences(app);
+    let items = app.palette.state.items();
+    // Thumbnails follow the result rows alone, not the headings and actions between them.
     let thumbs_match = !jump::is_open(app)
         && app.palette.thumbs.generation() == Some(app.palette.asked)
-        && app.palette.thumbs.len() == app.palette.state.items().len();
-    let updates: Vec<_> = app
-        .palette
-        .state
-        .items()
+        && app.palette.thumbs.len() == results_before(items, items.len());
+    let mut result = 0;
+    let updates: Vec<_> = items
         .iter()
-        .enumerate()
-        .map(|(index, item)| {
+        .map(|item| {
             let custom = app
                 .palette
                 .found
                 .get(&item.id)
                 .map(|found| path_customization(preferences, &found.path));
-            let thumb = thumbs_match.then(|| app.palette.thumbs.thumbnail_at(index));
+            let at = (item.kind == RowKind::Result).then(|| {
+                result += 1;
+                result - 1
+            });
+            let thumb = at
+                .filter(|_| thumbs_match)
+                .map(|at| app.palette.thumbs.thumbnail_at(at));
             (custom, thumb)
         })
         .collect();
@@ -254,6 +267,15 @@ fn refresh_customizations(app: &mut App) {
     }
 }
 
+/// How many result rows lie before row `row`: a row's place among the results, whose
+/// thumbnails [`thumbs`] holds in order.
+fn results_before(items: &[PaletteItem], row: usize) -> usize {
+    let rows = &items[..row.min(items.len())];
+    rows.iter()
+        .filter(|item| item.kind == RowKind::Result)
+        .count()
+}
+
 fn no_text(_: &App, at: &Situation) -> bool {
     !at.text()
 }
@@ -277,7 +299,10 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
         |app: &mut App| &mut app.palette.state,
     )
     .thumbnails(shell::thumbnails, step)
-    .on_visible(|app: &mut App, range| {
+    .on_visible(|app: &mut App, rows| {
+        app.palette.visible_rows = rows.clone();
+        let items = app.palette.state.items();
+        let range = results_before(items, rows.start)..results_before(items, rows.end);
         if app.palette.thumbs.see(range) {
             app.palette.later.then(|_, tx| {
                 tx.wake_after(std::time::Duration::ZERO);
@@ -382,6 +407,7 @@ pub(crate) fn sync_preferences(app: &mut App, tx: &mut Tx) {
 fn search_in(app: &mut App, to_contents: bool, tx: &mut Tx) {
     if to_contents {
         app.palette.session.cancel();
+        search::stop(app);
         app.palette.found.clear();
         thumbs::clear(app);
         contents::opened(app);
@@ -474,10 +500,14 @@ fn heard(app: &mut App, intent: PaletteIntent, tx: &mut Tx) {
         }
         PaletteIntent::Switch => switch(app, tx),
         PaletteIntent::Info => stats::toggle(app, tx),
-        PaletteIntent::Act { id } => contents::act(app, &id, tx),
+        PaletteIntent::Act { id } if app.palette.contents_open => contents::act(app, &id, tx),
+        PaletteIntent::Act { id } => search::act(app, &id, tx),
         PaletteIntent::Open { id, .. } => act::open(app, &id, tx),
         PaletteIntent::Reveal { id } => act::reveal(app, &id, tx),
-        PaletteIntent::ResultMenu { id, at } => menu::open(app, &id, at),
+        PaletteIntent::ResultMenu { id, at } => {
+            search::chose(app, &id);
+            menu::open(app, &id, at);
+        }
         PaletteIntent::Closed { by } => closed(app, by),
         _ => {}
     }
@@ -487,6 +517,7 @@ fn heard(app: &mut App, intent: PaletteIntent, tx: &mut Tx) {
 /// again as it opens; any other mode searches no contents.
 fn closed(app: &mut App, by: By) {
     app.palette.session.cancel();
+    search::stop(app);
     app.palette.found.clear();
     contents::stop(app);
     app.palette.contents_open = false;

@@ -92,6 +92,11 @@ impl Model {
         changed
     }
 
+    /// The user moved the highlight since the query was asked.
+    pub fn navigated(&self) -> bool {
+        self.navigated
+    }
+
     pub fn highlighted(&self) -> Option<usize> {
         self.highlighted.filter(|&i| i < self.shown.len())
     }
