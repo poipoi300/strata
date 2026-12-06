@@ -101,21 +101,23 @@ struct Followed {
     roots: Vec<PathBuf>,
     /// The daemon process it lives in, from the first read after it was named.
     instance: Option<String>,
-    /// When the results were last searched again for it, and how many files it had done then.
+    /// The files it had done at the last read, and those seen done since it was followed.
+    done: (u64, u64),
+    /// When the results were last searched again for it, and how many files were seen done then.
     refreshed: (Option<Instant>, u64),
 }
 
 impl Followed {
     /// Whether the results are due to be searched again for the request at `done` files: every
-    /// [`REFRESH`] while its files finish. Counting fewer, it started over.
+    /// [`REFRESH`] while files finish. Counting fewer, it started over (a resume walks anew):
+    /// only what it gains counts.
     fn refresh(&mut self, done: u64, now: Instant) -> bool {
-        if done < self.refreshed.1 {
-            self.refreshed = (None, 0);
-        }
+        let (last, seen) = self.done;
+        self.done = (done, seen + done.saturating_sub(last));
         let (at, before) = self.refreshed;
-        let due = done != before && at.is_none_or(|at| now.duration_since(at) >= REFRESH);
+        let due = self.done.1 > before && at.is_none_or(|at| now.duration_since(at) >= REFRESH);
         if due {
-            self.refreshed = (Some(now), done);
+            self.refreshed = (Some(now), self.done.1);
         }
         due
     }
@@ -215,6 +217,7 @@ impl Here {
                     id: request.id,
                     roots: request.roots,
                     instance: None,
+                    done: (0, 0),
                     refreshed: (None, 0),
                 });
                 Some(Duration::ZERO)

@@ -3071,3 +3071,47 @@ fn a_request_the_daemon_wont_join_leaves_the_consent_row() {
         },
     );
 }
+
+#[test]
+fn a_resumed_request_counting_from_less_still_refreshes() {
+    use super::indexing::Folder as State;
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_resumed_request_counting_from_less_still_refreshes",
+        |mut h| {
+            let _folder = ready(&mut h);
+            let spec = Spec::new();
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            open_k(&mut h);
+            type_q(&mut h, "quarterly");
+            settle(&mut h, None);
+            assert!(h.run_until(PATIENCE, |_| jobs(&spec) == [(1, "running")]));
+            let at = |done: u64| {
+                move |h: &Offscreen| {
+                    matches!(folder_state(h),
+                        Some(State::Indexing(Some(run))) if run.done_files == done)
+                }
+            };
+
+            // Refreshed at 2 files; 4 come within the next 2 s, too soon to refresh.
+            let before = folder_searches(&daemon);
+            spec.with(|d| d.progress(1, (2, 200), (12, 1200)));
+            assert!(h.run_until(PATIENCE, |_| folder_searches(&daemon) > before));
+            let refreshed = folder_searches(&daemon);
+            spec.with(|d| d.progress(1, (4, 400), (12, 1200)));
+            assert!(h.run_until(PATIENCE, at(4)));
+
+            // Paused and resumed at once, it walks anew and counts 2: the 4 files found since
+            // the refresh still refresh the results once 2 s have passed.
+            spec.with(|d| {
+                d.pause();
+                d.resume();
+                d.progress(1, (2, 200), (12, 1200));
+            });
+            assert!(h.run_until(PATIENCE, at(2)));
+            assert!(h.run_until(PATIENCE, |_| folder_searches(&daemon) > refreshed));
+        },
+    );
+}
