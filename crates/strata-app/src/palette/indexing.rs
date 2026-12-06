@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: MIT
 
 //! Ctrl+K's Contents mode indexes the folder it opens over: whatever media-index hasn't indexed
-//! there yet, its progress in files and bytes on the folder's heading. More than [`LARGE`] to
-//! index, a home folder, the root or a network share waits until the user agrees, once a
-//! session for each folder.
+//! there yet, its progress in files and bytes on the folder's heading.
 //!
-//! Each read of the daemon says where the folder stands: a request covering it, running or
-//! paused, or else what is left to index there. All this process keeps, for all its windows,
-//! is what the daemon can't say: the folders the user agreed to index, and this process's own
-//! `index_folders` calls, on their way or returned.
+//! The daemon owns each request. Each opening asks it to index the folder without waiting, then
+//! follows the request it names, new or joined, by id in `status`. The daemon asks first about
+//! more than [`LARGE`] to index, a home folder, the root or a network share; once the user agrees,
+//! every window of this process goes ahead with those folders, as the daemon resolved them,
+//! until the folder resolves elsewhere.
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -20,11 +19,8 @@ use std::{
 use rune::Tx;
 use strata_components::search_palette::{PaletteItem, RowKind};
 use strata_core::i18n::{count_u64, file_size, integer, tr};
-use strata_fs::{
-    adapters::mount_watch,
-    services::content_search::{
-        ContentError, ContentEstimate, ContentIndex, ContentStatus, IndexRun, Indexed,
-    },
+use strata_fs::services::content_search::{
+    Asked, Caution, ContentError, ContentStatus, IndexRun, RequestState,
 };
 use strata_kit::icons::IconName;
 
@@ -32,40 +28,35 @@ use crate::App;
 
 /// More than this left to index waits until the user agrees (decimal, as sizes show).
 pub(super) const LARGE: u64 = 30_000_000_000;
-/// How often the daemon is read while the folder indexes or is paused.
+/// How often the followed request is read.
 const POLL: Duration = Duration::from_millis(500);
-/// How often the daemon is read while the folder waits for the user.
-const WAITING: Duration = Duration::from_secs(1);
+/// How often the daemon is asked again while the folder waits for the user.
+const WAITING: Duration = Duration::from_secs(2);
 /// How often the folder's results are searched again while it indexes.
 const REFRESH: Duration = Duration::from_secs(2);
+/// How many times in a row an opening asks again for a request the daemon lost.
+const RETRIES: u8 = 3;
 
 /// The folder's heading.
 pub(super) const HERE: &str = ":here";
-/// The action that starts indexing a folder that waits for the user.
+/// The action that agrees to index a folder the daemon asks about.
 pub(super) const AGREE: &str = ":index";
-
-/// Why a folder waits until the user agrees to index it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Why {
-    Large,
-    Home,
-    Root,
-    Remote,
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Folder {
-    /// Asking the daemon what is left to index there.
+    /// Asking the daemon to index it.
     Checking,
-    /// Waiting for the user: what is left to index, and why it waits.
+    /// Waiting for the user: what is left to index in `roots`, the folders as the daemon
+    /// resolved them, and why the daemon asks.
     Waiting {
         files: u64,
         bytes: u64,
-        why: Why,
+        why: Vec<Caution>,
+        roots: Vec<PathBuf>,
     },
-    /// Indexing, with the daemon's progress once it reports some.
+    /// Indexing, with the request's progress once it has some.
     Indexing(Option<IndexRun>),
-    /// Indexing is paused: the daemon keeps the folder's request until it resumes.
+    /// The request is paused: the daemon keeps it until indexing resumes.
     Paused,
     Indexed,
     Failed(String),
@@ -75,66 +66,53 @@ pub(super) enum Folder {
 pub(super) struct Here {
     /// The opening, by its [`ticket`]: an answer for another is dropped.
     token: u64,
-    /// The folder as the active column lists it: what the daemon is asked about.
+    /// The folder as the active column lists it: what the daemon is asked to index.
     listed: PathBuf,
-    /// The folder as the daemon resolved it, once an estimate said: what requests name.
+    /// The folder as the daemon last resolved it: what its searches keep to.
     resolved: Option<PathBuf>,
     state: Folder,
-    /// How many index calls had returned ([`Shared::returned`]) when the opening began, and
-    /// when the estimate a waiting folder stands on was sent.
-    opened: u64,
-    estimated: u64,
-    /// The opening saw the folder indexing or paused: once indexed, its results are searched
-    /// again.
-    worked: bool,
-    /// This opening's last index call failed: a second failure in a row ends the opening.
-    failed: bool,
+    /// The request followed, once the daemon named one.
+    followed: Option<Followed>,
+    /// How many times in a row the opening asked again for a request the daemon lost.
+    retries: u8,
+    /// Nothing was left to index when the request was made: the folder shows indexed until
+    /// the request finds files after all.
+    quiet: bool,
 }
 
-impl Here {
-    /// A new opening over `listed`, which stays shown as indexed while it is checked again if
-    /// it was: what changed since is indexed without a word.
-    fn new(listed: PathBuf, indexed: bool) -> Self {
-        Self {
-            token: ticket(),
-            listed,
-            resolved: None,
-            state: match indexed {
-                true => Folder::Indexed,
-                false => Folder::Checking,
-            },
-            opened: shared(|shared| shared.returned),
-            estimated: 0,
-            worked: false,
-            failed: false,
+/// A request the daemon named, followed by its id.
+struct Followed {
+    id: u64,
+    roots: Vec<PathBuf>,
+    /// The daemon process it lives in, from the first read after it was named.
+    instance: Option<String>,
+    /// When the results were last searched again for it, and how many files it had done then.
+    refreshed: (Option<Instant>, u64),
+}
+
+impl Followed {
+    /// Whether the results are due to be searched again for the request at `done` files: every
+    /// [`REFRESH`] while its files finish. Counting fewer, it started over.
+    fn refresh(&mut self, done: u64, now: Instant) -> bool {
+        if done < self.refreshed.1 {
+            self.refreshed = (None, 0);
         }
-    }
-
-    /// The folder as requests name it: resolved, or as listed until the daemon says.
-    fn folder(&self) -> &Path {
-        self.resolved.as_deref().unwrap_or(&self.listed)
-    }
-
-    /// A folder waiting for the user needs no new estimate: no index call over it returned
-    /// since, and nobody agreed.
-    fn holds(&self, shared: &Shared) -> bool {
-        let folder = self.folder();
-        matches!(self.state, Folder::Waiting { .. })
-            && !shared.returned_since(folder, self.estimated)
-            && !shared.agreed.contains(folder)
+        let (at, before) = self.refreshed;
+        let due = done != before && at.is_none_or(|at| now.duration_since(at) >= REFRESH);
+        if due {
+            self.refreshed = (Some(now), done);
+        }
+        due
     }
 }
 
 #[derive(Default)]
 pub(super) struct Indexing {
     here: Option<Here>,
-    /// When to read the daemon next.
+    /// When to call the daemon next.
     due: Option<Instant>,
-    /// The opening whose read is on its way: one at a time.
-    reading: Option<u64>,
-    /// When the folder's results were last searched again, and how many files the followed run
-    /// had done then.
-    refreshed: Option<(Instant, u64)>,
+    /// The opening whose call is on its way: one at a time.
+    calling: Option<u64>,
 }
 
 impl Indexing {
@@ -148,46 +126,26 @@ impl Indexing {
     }
 }
 
-/// What this process knows that the daemon doesn't say, for all its windows (on the UI thread).
-/// Folders are as the daemon resolved them.
+/// What the user agreed to index, for all this process's windows (on the UI thread).
 #[derive(Default)]
-struct Shared {
-    /// Folders the user agreed to index this session.
-    agreed: HashSet<PathBuf>,
-    /// Folders with an `index_folders` call of this process's on its way: the daemon may not
-    /// list it yet.
-    starting: HashSet<PathBuf>,
-    /// How many of those calls have returned.
-    returned: u64,
-    /// When each folder's last call returned, by `returned`, and whether it indexed the folder.
-    finished: HashMap<PathBuf, (u64, bool)>,
-}
-
-impl Shared {
-    fn starting(&self, folder: &Path) -> bool {
-        self.starting.iter().any(|asked| overlap(asked, folder))
-    }
-
-    /// Whether a call over `folder`, in it or around it, returned after `since`.
-    fn returned_since(&self, folder: &Path, since: u64) -> bool {
-        let mut finished = self.finished.iter();
-        finished.any(|(asked, &(at, _))| at > since && overlap(asked, folder))
-    }
-
-    /// Whether a call over `folder` or a folder around it indexed it after `since`.
-    fn indexed_since(&self, folder: &Path, since: u64) -> bool {
-        let mut finished = self.finished.iter();
-        finished.any(|(asked, &(at, done))| done && at > since && folder.starts_with(asked))
-    }
+struct Consents {
+    /// The folders, as the daemon resolved them, the user agreed to index this session.
+    agreed: HashSet<BTreeSet<PathBuf>>,
+    /// The folders the daemon last named for each folder as listed.
+    named: HashMap<PathBuf, Vec<PathBuf>>,
 }
 
 thread_local! {
-    static SHARED: RefCell<Shared> = RefCell::default();
+    static CONSENTS: RefCell<Consents> = RefCell::default();
     static TICKETS: Cell<u64> = const { Cell::new(0) };
 }
 
-fn shared<T>(with: impl FnOnce(&mut Shared) -> T) -> T {
-    SHARED.with_borrow_mut(with)
+fn consents<T>(with: impl FnOnce(&mut Consents) -> T) -> T {
+    CONSENTS.with_borrow_mut(with)
+}
+
+fn set(roots: &[PathBuf]) -> BTreeSet<PathBuf> {
+    roots.iter().cloned().collect()
 }
 
 /// A number nothing else of this process's has: what an answer is matched by.
@@ -198,9 +156,126 @@ pub(super) fn ticket() -> u64 {
     })
 }
 
-/// Whether `a` and `b` are one folder, or one holds the other.
-fn overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+impl Here {
+    /// The folder as its searches keep to: resolved, or as listed until the daemon says.
+    fn folder(&self) -> &Path {
+        self.resolved.as_deref().unwrap_or(&self.listed)
+    }
+
+    /// The daemon named `roots` for the folder.
+    fn named(&mut self, roots: &[PathBuf]) {
+        self.resolved = roots.first().cloned();
+        consents(|consents| consents.named.insert(self.listed.clone(), roots.to_vec()));
+    }
+
+    /// The daemon answered the opening's ask, which `confirmed` the folders named: when to call
+    /// it next.
+    fn asked(&mut self, asked: Asked, confirmed: Option<&[PathBuf]>) -> Option<Duration> {
+        match asked {
+            Asked::Consent(consent) => {
+                self.named(&consent.roots);
+                let roots = set(&consent.roots);
+                let agreed = consents(|consents| consents.agreed.contains(&roots));
+                // Agreed meanwhile, here or in another window: asked again, confirmed.
+                if agreed && confirmed.is_none_or(|confirmed| set(confirmed) != roots) {
+                    return Some(Duration::ZERO);
+                }
+                self.state = Folder::Waiting {
+                    files: consent.pending_files,
+                    bytes: consent.pending_bytes,
+                    why: consent.why,
+                    roots: consent.roots,
+                };
+                Some(WAITING)
+            }
+            Asked::Request(request) => {
+                self.named(&request.roots);
+                self.quiet = request.pending_files == Some(0);
+                self.state = match request.state {
+                    RequestState::Paused => Folder::Paused,
+                    _ if self.quiet => Folder::Indexed,
+                    _ => Folder::Indexing(None),
+                };
+                self.followed = Some(Followed {
+                    id: request.id,
+                    roots: request.roots,
+                    instance: None,
+                    refreshed: (None, 0),
+                });
+                Some(Duration::ZERO)
+            }
+        }
+    }
+
+    /// The opening's ask failed: asked again while the opening recovers a lost request, at most
+    /// [`RETRIES`] times in a row; otherwise the folder fails.
+    fn not_asked(&mut self, error: &ContentError) -> Option<Duration> {
+        if self.retries == 0 || self.retries >= RETRIES {
+            self.state = Folder::Failed(failure(error));
+            return None;
+        }
+        self.retries += 1;
+        Some(POLL)
+    }
+
+    /// A `status` read: the followed request as it stands. When to call the daemon next, and
+    /// whether to search the results again.
+    fn read(&mut self, status: &ContentStatus, now: Instant) -> (Option<Duration>, bool) {
+        // Nothing followed: the daemon is asked.
+        let Some(followed) = self.followed.as_mut() else {
+            return (Some(Duration::ZERO), false);
+        };
+        let instance = followed
+            .instance
+            .get_or_insert_with(|| status.instance.clone());
+        let found = (*instance == status.instance).then(|| {
+            let mut requests = status.requests.iter();
+            requests.find(|request| {
+                request.id == followed.id && set(&request.run.roots) == set(&followed.roots)
+            })
+        });
+        let Some(request) = found.flatten() else {
+            // The daemon restarted, or forgot it.
+            self.followed = None;
+            if self.retries >= RETRIES {
+                self.state = Folder::Failed(tr("Could not index"));
+                return (None, false);
+            }
+            self.retries += 1;
+            return (Some(Duration::ZERO), false);
+        };
+        self.retries = 0;
+        let run = &request.run;
+        match request.state {
+            RequestState::Waiting | RequestState::Running => {
+                let progress =
+                    request.state == RequestState::Running && !run.scanning && run.total_files > 0;
+                self.quiet &= !progress;
+                self.state = match self.quiet {
+                    true => Folder::Indexed,
+                    false => Folder::Indexing(progress.then(|| run.clone())),
+                };
+                (Some(POLL), followed.refresh(run.done_files, now))
+            }
+            RequestState::Paused => {
+                self.state = Folder::Paused;
+                (Some(POLL), false)
+            }
+            // What shows may predate its end, even one another window started.
+            RequestState::Done => {
+                self.state = Folder::Indexed;
+                (None, true)
+            }
+            RequestState::Failed => {
+                let mut words = tr("Could not index");
+                if let Some(error) = request.error.as_deref().filter(|error| !error.is_empty()) {
+                    words = format!("{words} · {error}");
+                }
+                self.state = Folder::Failed(words);
+                (None, false)
+            }
+        }
+    }
 }
 
 /// The folder the active column lists, unless it isn't a local path or the daemon can't take
@@ -212,8 +287,9 @@ fn current_folder(app: &App) -> Option<PathBuf> {
     path.to_str().is_some().then(|| path.to_path_buf())
 }
 
-/// Contents mode opened, over the active column's folder: it is read again now, in the same
-/// opening while that goes on there, or in a new one.
+/// Contents mode opened over the active column's folder: a new opening asks the daemon now,
+/// showing the folder indexed, indexing or paused as the last one over it did until it answers.
+/// Only the daemon's answer asks the user.
 pub(super) fn open(app: &mut App) {
     let listed = current_folder(app);
     let indexing = &mut app.palette.contents.indexing;
@@ -223,78 +299,30 @@ pub(super) fn open(app: &mut App) {
         return;
     };
     let before = indexing.here.take().filter(|here| here.listed == listed);
-    indexing.here = Some(match before {
-        Some(here) if !matches!(here.state, Folder::Indexed | Folder::Failed(_)) => here,
-        before => {
-            indexing.refreshed = None;
-            let indexed = before.is_some_and(|here| here.state == Folder::Indexed);
-            Here::new(listed, indexed)
-        }
+    let state = before.map(|here| here.state).filter(|state| {
+        matches!(
+            state,
+            Folder::Indexed | Folder::Indexing(_) | Folder::Paused
+        )
+    });
+    let resolved = consents(|consents| consents.named.get(&listed)?.first().cloned());
+    indexing.here = Some(Here {
+        token: ticket(),
+        listed,
+        resolved,
+        state: state.unwrap_or(Folder::Checking),
+        followed: None,
+        retries: 0,
+        quiet: false,
     });
     indexing.due = Some(Instant::now());
 }
 
-/// What a read found of the folder.
-enum Read {
-    /// A run indexing it, or a paused request kept for it.
-    Running(IndexRun),
-    Queued,
-    /// Neither, and nothing estimated.
-    Neither,
-    /// Neither: what is left to index.
-    Left(ContentEstimate),
-    /// `status` failed: read again while the folder is followed.
-    Unread(ContentError),
-    /// `estimate` failed.
-    Failed(ContentError),
-}
-
-/// A request covering `folder` (naming it, a folder in it or one around it) that `status`
-/// lists.
-fn seen(status: &ContentStatus, folder: &Path) -> Option<Read> {
-    let covers = |roots: &[PathBuf]| roots.iter().any(|root| overlap(root, folder));
-    if let Some(run) = status.runs.iter().find(|run| covers(&run.roots)) {
-        return Some(Read::Running(run.clone()));
-    }
-    status
-        .queued
-        .iter()
-        .any(|roots| covers(roots))
-        .then_some(Read::Queued)
-}
-
-/// Reads the daemon off the UI thread about `folder`, as requests name it so far and as the
-/// column lists it; estimates what is left there if `estimate` and no request covers it. What
-/// it found, and the folder as the daemon resolved it, once an estimate said.
-fn read(
-    index: &ContentIndex,
-    (folder, listed): (PathBuf, PathBuf),
-    estimate: bool,
-) -> (Option<PathBuf>, Read) {
-    let status = match index.status() {
-        Ok(status) => status,
-        Err(error) => return (None, Read::Unread(error)),
-    };
-    if let Some(read) = seen(&status, &folder) {
-        return (None, read);
-    }
-    if !estimate {
-        return (None, Read::Neither);
-    }
-    let left = match index.estimate(&listed) {
-        Ok(left) => left,
-        Err(error) => return (None, Read::Failed(error)),
-    };
-    let resolved = left.roots.first().cloned().unwrap_or(listed);
-    // Requests name the folder as resolved: the first read may have missed one.
-    if resolved != folder {
-        match index.status().map(|status| seen(&status, &resolved)) {
-            Ok(Some(read)) => return (Some(resolved), read),
-            Ok(None) => {}
-            Err(error) => return (Some(resolved), Read::Unread(error)),
-        }
-    }
-    (Some(resolved), Read::Left(left))
+/// What a call to the daemon answered.
+enum Answer {
+    /// To an ask, which confirmed these folders.
+    Asked(Result<Asked, ContentError>, Option<Vec<PathBuf>>),
+    Read(Result<ContentStatus, ContentError>),
 }
 
 fn stopped() -> ContentError {
@@ -311,13 +339,14 @@ fn failure(error: &ContentError) -> String {
     }
 }
 
-/// One frame while Contents mode shows: reads the daemon when due.
+/// One frame while Contents mode shows: asks the daemon to index the folder, or reads the
+/// request it named, when due.
 pub(super) fn poll(app: &mut App, tx: &mut Tx) {
     let indexing = &mut app.palette.contents.indexing;
     let (Some(here), Some(due)) = (&indexing.here, indexing.due) else {
         return;
     };
-    if indexing.reading == Some(here.token) {
+    if indexing.calling == Some(here.token) {
         return;
     }
     let now = Instant::now();
@@ -325,131 +354,65 @@ pub(super) fn poll(app: &mut App, tx: &mut Tx) {
         tx.wake_after(due - now);
         return;
     }
-    let asked = (here.folder().to_path_buf(), here.listed.clone());
-    let (since, estimate) = shared(|shared| {
-        let estimate = !shared.starting(&asked.0) && !here.holds(shared);
-        (shared.returned, estimate)
-    });
     let token = here.token;
+    // The folders the user agreed to, if the daemon last named those.
+    let ask = here.followed.is_none().then(|| {
+        let confirmed = consents(|consents| {
+            let named = consents.named.get(&here.listed)?;
+            consents.agreed.contains(&set(named)).then(|| named.clone())
+        });
+        (here.listed.clone(), confirmed)
+    });
     indexing.due = None;
-    indexing.reading = Some(token);
+    indexing.calling = Some(token);
     let index = app.palette.contents.index.clone();
     let later = app.palette.later.clone();
     glib::MainContext::default().spawn_local(async move {
-        let (resolved, found) = gio::spawn_blocking(move || read(&index, asked, estimate))
-            .await
-            .unwrap_or_else(|_| (None, Read::Failed(stopped())));
-        later.then(move |app: &mut App, tx: &mut Tx| {
-            landed(app, (token, since), resolved, found, tx)
+        let asking = ask.as_ref().map(|(_, confirmed)| confirmed.clone());
+        let answer = gio::spawn_blocking(move || match ask {
+            Some((listed, confirmed)) => {
+                let asked = index.request_index(&listed, LARGE, confirmed.as_deref());
+                Answer::Asked(asked, confirmed)
+            }
+            None => Answer::Read(index.status()),
+        })
+        .await
+        .unwrap_or_else(|_| match asking {
+            Some(confirmed) => Answer::Asked(Err(stopped()), confirmed),
+            None => Answer::Read(Err(stopped())),
         });
+        later.then(move |app: &mut App, tx: &mut Tx| landed(app, token, answer, tx));
         crate::host::queues::wake_pending();
     });
 }
 
-/// The read for the opening `token`, sent once `since` index calls had returned, found `read`
-/// of the folder, resolved as `resolved` if an estimate said.
-fn landed(
-    app: &mut App,
-    (token, since): (u64, u64),
-    resolved: Option<PathBuf>,
-    read: Read,
-    tx: &mut Tx,
-) -> bool {
+/// The daemon answered the opening `token`'s call.
+fn landed(app: &mut App, token: u64, answer: Answer, tx: &mut Tx) -> bool {
     let indexing = &mut app.palette.contents.indexing;
-    if indexing.reading == Some(token) {
-        indexing.reading = None;
+    if indexing.calling == Some(token) {
+        indexing.calling = None;
     }
     let Some(here) = indexing.here.as_mut().filter(|here| here.token == token) else {
-        // Another opening's read: this one's may be due.
+        // Another opening's answer: this one's call may be due.
         if indexing.due.is_some() {
             tx.wake_after(Duration::ZERO);
         }
         return false;
     };
     let searched = here.folder().to_path_buf();
-    here.resolved = resolved.or(here.resolved.take());
-    // Results searched under the listed path move to the resolved one.
-    let mut search = here.folder() != searched;
-    let mut start = false;
     let now = Instant::now();
-    let following = matches!(
-        here.state,
-        Folder::Waiting { .. } | Folder::Indexing(_) | Folder::Paused
-    );
-    indexing.due = match read {
-        Read::Running(run) => {
-            // A run followed anew, a resumed one among them, counts its files from its start.
-            let same = matches!(&here.state, Folder::Indexing(Some(old)) if old.roots == run.roots);
-            if !same {
-                indexing.refreshed = None;
-            }
-            let due = indexing.refreshed.is_none_or(|(at, done)| {
-                run.done_files != done && now.duration_since(at) >= REFRESH
-            });
-            if due {
-                indexing.refreshed = Some((now, run.done_files));
-                search = true;
-            }
-            here.state = Folder::Indexing(Some(run));
-            here.worked = true;
-            Some(now + POLL)
-        }
-        Read::Queued => {
-            here.state = Folder::Paused;
-            here.worked = true;
-            Some(now + POLL)
-        }
-        // This process's call is on its way, which the daemon may not list yet.
-        Read::Neither | Read::Left(_) if shared(|shared| shared.starting(here.folder())) => {
-            here.state = Folder::Indexing(None);
-            here.worked = true;
-            Some(now + POLL)
-        }
-        Read::Neither if shared(|shared| here.holds(shared)) => Some(now + WAITING),
-        // An estimate is due.
-        Read::Neither => Some(now),
-        Read::Left(left) => {
-            let folder = here.folder();
-            let (stale, indexed, agreed) = shared(|shared| {
-                (
-                    shared.returned_since(folder, since),
-                    shared.indexed_since(folder, here.opened),
-                    shared.agreed.contains(folder),
-                )
-            });
-            if stale {
-                // An index call over the folder returned since the estimate was asked for.
-                Some(now)
-            } else if left.pending_files == 0 || indexed {
-                here.state = Folder::Indexed;
-                search |= here.worked;
-                None
-            } else {
-                match why(here, left.pending_bytes) {
-                    Some(why) if !agreed => {
-                        here.state = Folder::Waiting {
-                            files: left.pending_files,
-                            bytes: left.pending_bytes,
-                            why,
-                        };
-                        here.estimated = since;
-                        Some(now + WAITING)
-                    }
-                    _ => {
-                        start = true;
-                        None
-                    }
-                }
-            }
-        }
-        Read::Unread(_) if following => Some(now + POLL),
-        Read::Unread(error) | Read::Failed(error) => {
-            here.state = Folder::Failed(failure(&error));
-            None
-        }
+    let (next, refresh) = match answer {
+        Answer::Asked(Ok(asked), confirmed) => (here.asked(asked, confirmed.as_deref()), false),
+        Answer::Asked(Err(error), _) => (here.not_asked(&error), false),
+        Answer::Read(Ok(status)) => here.read(&status, now),
+        // The request goes on as far as anyone knows.
+        Answer::Read(Err(_)) => (Some(POLL), false),
     };
-    if start {
-        self::start(app);
+    // Results searched under the listed path move to the resolved one.
+    let search = refresh || here.folder() != searched;
+    indexing.due = next.map(|after| now + after);
+    if let Some(after) = next {
+        tx.wake_after(after);
     }
     if search {
         super::contents::search_again(app);
@@ -457,95 +420,21 @@ fn landed(
     super::contents::shown_again(app, tx)
 }
 
-/// Why the folder `here`, with `bytes` left to index, waits until the user agrees, if it does:
-/// as the column lists it or as the daemon resolved it.
-fn why(here: &Here, bytes: u64) -> Option<Why> {
-    let (listed, folder) = (here.listed.as_path(), here.folder());
-    let mounts = mount_watch::latest();
-    if listed.parent().is_none() || folder.parent().is_none() {
-        Some(Why::Root)
-    } else if [listed, folder].contains(&glib::home_dir().as_path()) {
-        Some(Why::Home)
-    } else if mounts.is_remote_share(listed) || mounts.is_remote_share(folder) {
-        Some(Why::Remote)
-    } else {
-        (bytes > LARGE).then_some(Why::Large)
-    }
-}
-
-/// Asks the daemon to index the folder, as the column lists it; the daemon is read until the
-/// call returns.
-fn start(app: &mut App) {
-    let indexing = &mut app.palette.contents.indexing;
-    let Some(here) = indexing.here.as_mut() else {
-        return;
-    };
-    here.state = Folder::Indexing(None);
-    here.worked = true;
-    indexing.due = Some(Instant::now() + POLL);
-    let (token, listed, folder) = (here.token, here.listed.clone(), here.folder().to_path_buf());
-    shared(|shared| shared.starting.insert(folder.clone()));
-    let index = app.palette.contents.index.clone();
-    let later = app.palette.later.clone();
-    glib::MainContext::default().spawn_local(async move {
-        let result = gio::spawn_blocking(move || index.index(&listed))
-            .await
-            .unwrap_or_else(|_| Err(stopped()));
-        // Here rather than in `ended`, which a closed window never runs.
-        shared(|shared| {
-            shared.starting.remove(&folder);
-            shared.returned += 1;
-            let done = result == Ok(Indexed::Done);
-            shared.finished.insert(folder, (shared.returned, done));
-        });
-        later.then(move |app: &mut App, tx: &mut Tx| ended(app, token, result, tx));
-        crate::host::queues::wake_pending();
-    });
-}
-
-/// The opening `token`'s index call returned: the daemon is read again now.
-fn ended(app: &mut App, token: u64, result: Result<Indexed, ContentError>, tx: &mut Tx) -> bool {
-    let indexing = &mut app.palette.contents.indexing;
-    let Some(here) = indexing.here.as_mut().filter(|here| here.token == token) else {
-        return false;
-    };
-    match result {
-        // Twice in a row: not again until Contents opens anew.
-        Err(error) if here.failed => {
-            here.state = Folder::Failed(failure(&error));
-            indexing.due = None;
-            return super::contents::shown_again(app, tx);
-        }
-        // A daemon that went away fails a call too: the next read starts it again.
-        Err(_) => here.failed = true,
-        Ok(_) => here.failed = false,
-    }
-    indexing.due = Some(Instant::now());
-    tx.wake_after(Duration::ZERO);
-    false
-}
-
-/// The user agreed to index the folder that waited.
+/// The user agreed to index the folder the daemon asked about: it is asked again, confirming
+/// the folders it named.
 pub(super) fn agree(app: &mut App, tx: &mut Tx) -> bool {
     let indexing = &mut app.palette.contents.indexing;
-    let Some(here) = indexing.here.as_ref() else {
+    let Some(here) = indexing.here.as_mut() else {
         return false;
     };
-    if !matches!(here.state, Folder::Waiting { .. }) {
+    let Folder::Waiting { roots, .. } = &here.state else {
         return false;
-    }
-    let folder = here.folder().to_path_buf();
-    let changed = shared(|shared| {
-        shared.agreed.insert(folder.clone());
-        shared.starting(&folder) || shared.returned_since(&folder, here.estimated)
-    });
-    if changed {
-        // Another window's call over the folder: what is left is read again.
-        indexing.due = Some(Instant::now());
-        tx.wake_after(Duration::ZERO);
-        return false;
-    }
-    start(app);
+    };
+    let roots = set(roots);
+    consents(|consents| consents.agreed.insert(roots));
+    here.state = Folder::Indexing(None);
+    indexing.due = Some(Instant::now());
+    tx.wake_after(Duration::ZERO);
     super::contents::shown_again(app, tx)
 }
 
@@ -594,8 +483,6 @@ pub(super) fn rows(app: &App, quiet: bool) -> Vec<PaletteItem> {
         Folder::Checking => (tr("Checking what to index…"), None),
         Folder::Waiting { .. } => (tr("Not indexed"), None),
         Folder::Indexing(None) => (tr("Indexing…"), Some(0.0)),
-        // Its totals are not known yet.
-        Folder::Indexing(Some(run)) if run.scanning => (tr("Indexing…"), Some(0.0)),
         Folder::Indexing(Some(run)) => (
             rust_i18n::t!("Indexing %{progress}", progress = progress(run)).into_owned(),
             Some(fraction(run)),
@@ -607,20 +494,25 @@ pub(super) fn rows(app: &App, quiet: bool) -> Vec<PaletteItem> {
     };
     let label = rust_i18n::t!("In %{folder}", folder = name);
     let heading = PaletteItem::heading(HERE, label, detail).kind(RowKind::Heading { progress });
-    let Folder::Waiting { files, bytes, why } = here.state else {
+    let Folder::Waiting {
+        files, bytes, why, ..
+    } = &here.state
+    else {
         return vec![heading];
     };
     let label = rust_i18n::t!(
         "Index %{files} (%{size}) in %{folder}",
-        files = count_u64("files", files),
-        size = file_size(bytes),
+        files = count_u64("files", *files),
+        size = file_size(*bytes),
         folder = name
     );
-    let detail = match why {
-        Why::Large => tr("A large folder: indexing may take a long time"),
-        Why::Home => tr("Your whole home folder"),
-        Why::Root => tr("The whole file system"),
-        Why::Remote => tr("A network share: every file is read over the network"),
+    // The gravest reason, as the daemon lists them.
+    let detail = match why.first() {
+        Some(Caution::Root) => tr("The whole file system"),
+        Some(Caution::Home) => tr("Your whole home folder"),
+        Some(Caution::Network) => tr("A network share: every file is read over the network"),
+        Some(Caution::Size) => tr("A large folder: indexing may take a long time"),
+        None => String::new(),
     };
     let agree = PaletteItem::new(AGREE, label, detail)
         .kind(RowKind::Action)

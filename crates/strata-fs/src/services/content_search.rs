@@ -31,13 +31,11 @@ const EXACT_TIMEOUT: Duration = Duration::from_millis(1500);
 const HYBRID_TIMEOUT: Duration = Duration::from_secs(10);
 /// A control request (pause, resume, removing a folder) the daemon answers at once.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
-/// `estimate` walks the whole folder and checks each file against the index.
-const ESTIMATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// `index_folders` answers when the folder is indexed, which takes as long as its files do.
-const INDEX_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// `index_folders` with `confirm` first walks the whole folder and checks each file against the
 /// index.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// `resume` answers once the paused requests are done, which takes as long as their files do.
+const RESUME_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024;
 /// The most hits one search asks for (`search`'s `limit`).
 pub const MAX_CONTENT_HITS: usize = 200;
@@ -132,19 +130,6 @@ pub struct IndexRun {
     pub total_bytes: u64,
     pub done_files: u64,
     pub done_bytes: u64,
-}
-
-/// What a folder holds for the index, and what of it isn't indexed yet.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ContentEstimate {
-    /// The folders counted, as the daemon resolved them (symbolic links followed), in the
-    /// order asked; none from a daemon too old to say.
-    pub roots: Vec<PathBuf>,
-    pub total_files: u64,
-    pub total_bytes: u64,
-    /// New or changed files: what indexing the folder would process now.
-    pub pending_files: u64,
-    pub pending_bytes: u64,
 }
 
 /// A request `index_folders` made, as [`ContentStatus::requests`] lists it.
@@ -256,16 +241,6 @@ pub enum Removed {
     Busy,
 }
 
-/// How an `index_folders` request ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Indexed {
-    /// The folder is indexed.
-    Done,
-    /// Indexing is paused: the daemon keeps the request until `resume`
-    /// ([`ContentStatus::queued`]).
-    Paused,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentError {
     /// Nothing listens on the socket: the daemon isn't running.
@@ -334,29 +309,6 @@ impl ContentIndex {
         Ok(reply.hits.into_iter().map(WireHit::into_hit).collect())
     }
 
-    /// What `folder` holds for the index, and what of it isn't indexed yet. It walks the whole
-    /// folder, so it can take a while.
-    pub fn estimate(&self, folder: &Path) -> Result<ContentEstimate, ContentError> {
-        let request = Request::Estimate {
-            roots: vec![wire_path(folder)?],
-        };
-        let reply: EstimateReply = self.ask(&request, ESTIMATE_TIMEOUT)?;
-        Ok(reply.into_estimate())
-    }
-
-    /// Indexes `folder`, answering once it is done or paused: [`ContentStatus::runs`] shows its
-    /// progress meanwhile. The daemon keeps `folder` as one of its own folders.
-    pub fn index(&self, folder: &Path) -> Result<Indexed, ContentError> {
-        let request = Request::IndexFolders {
-            roots: vec![wire_path(folder)?],
-        };
-        let reply: IndexedReply = self.ask(&request, INDEX_TIMEOUT)?;
-        Ok(match reply.state.as_deref() {
-            Some("paused") => Indexed::Paused,
-            _ => Indexed::Done,
-        })
-    }
-
     /// Asks the daemon to index `folder` in the background, answering at once with the request,
     /// new or joined, that [`ContentStatus::requests`] follows. With more than `above_bytes` to
     /// index, a home folder, the root or a network share, the daemon first asks for consent,
@@ -371,7 +323,7 @@ impl ContentIndex {
         let confirmed_roots = confirmed
             .map(|roots| roots.iter().map(|root| wire_path(root)).collect())
             .transpose()?;
-        let request = Request::StartIndexing {
+        let request = Request::IndexFolders {
             roots: vec![wire_path(folder)?],
             wait: false,
             confirm: Confirm { above_bytes },
@@ -389,7 +341,7 @@ impl ContentIndex {
 
     /// Resumes indexing. The daemon answers once the paused requests it kept are done.
     pub fn resume(&self) -> Result<(), ContentError> {
-        let _: serde::de::IgnoredAny = self.ask(&Request::Resume, INDEX_TIMEOUT)?;
+        let _: serde::de::IgnoredAny = self.ask(&Request::Resume, RESUME_TIMEOUT)?;
         Ok(())
     }
 
@@ -533,14 +485,7 @@ enum Request<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         roots: Option<Vec<String>>,
     },
-    Estimate {
-        roots: Vec<String>,
-    },
     IndexFolders {
-        roots: Vec<String>,
-    },
-    #[serde(rename = "index_folders")]
-    StartIndexing {
         roots: Vec<String>,
         wait: bool,
         confirm: Confirm,
@@ -690,37 +635,6 @@ struct WireGpu {
 #[derive(Deserialize)]
 struct WireBackend {
     model_id: String,
-}
-
-#[derive(Deserialize)]
-struct EstimateReply {
-    #[serde(default)]
-    roots: Vec<PathBuf>,
-    #[serde(default)]
-    total_files: u64,
-    #[serde(default)]
-    total_bytes: u64,
-    pending_files: Option<u64>,
-    pending_bytes: Option<u64>,
-}
-
-impl EstimateReply {
-    /// A daemon too old to say what is pending has it all pending.
-    fn into_estimate(self) -> ContentEstimate {
-        ContentEstimate {
-            roots: self.roots,
-            total_files: self.total_files,
-            total_bytes: self.total_bytes,
-            pending_files: self.pending_files.unwrap_or(self.total_files),
-            pending_bytes: self.pending_bytes.unwrap_or(self.total_bytes),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct IndexedReply {
-    #[serde(default)]
-    state: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -49,8 +49,8 @@ pub(super) struct Stats {
     reading: Option<u64>,
     /// The indexed folders shown, by their row's id.
     folders: HashMap<String, PathBuf>,
-    /// The indexed folders a running or paused request covers or lies in, as last read: the
-    /// daemon won't remove them until it ends.
+    /// The indexed folders an unfinished request covers or lies in, as last read: the daemon
+    /// won't remove them until it ends.
     busy: HashSet<PathBuf>,
     /// The folder the daemon last refused to remove, for a request the details hadn't read yet.
     refused: Option<PathBuf>,
@@ -216,16 +216,21 @@ pub(super) fn folder(app: &App, id: &str) -> Option<PathBuf> {
     stats.folders.get(id).cloned()
 }
 
-/// Whether a running or paused request covers the indexed `folder`, or lies in it.
+/// Whether an unfinished request covers the indexed `folder`, or lies in it.
 pub(super) fn busy_folder(app: &App, folder: &Path) -> bool {
     let stats = app.palette.contents.stats.as_ref();
     stats.is_some_and(|stats| stats.busy.contains(folder))
 }
 
-/// The indexed folders `status` has a running or paused request for, in them or around them.
+/// The indexed folders `status` has an unfinished request for, in them or around them.
 fn busy(status: &ContentStatus) -> HashSet<PathBuf> {
     let runs = status.runs.iter().flat_map(|run| &run.roots);
-    let requested: Vec<&PathBuf> = runs.chain(status.queued.iter().flatten()).collect();
+    let requests = status.requests.iter();
+    let unfinished = requests.filter(|request| request.state.unfinished());
+    let requested: Vec<&PathBuf> = runs
+        .chain(status.queued.iter().flatten())
+        .chain(unfinished.flat_map(|request| &request.run.roots))
+        .collect();
     let overlaps = |root: &&PathBuf| {
         requested
             .iter()

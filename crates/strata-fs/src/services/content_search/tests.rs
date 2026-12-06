@@ -10,9 +10,8 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{
-    Asked, Caution, Consent, ContentError, ContentEstimate, ContentIndex, ContentMode,
-    ContentPlace, IndexRequest, IndexRun, Indexed, Removed, RequestState, Requested, Snippet,
-    parse_snippet,
+    Asked, Caution, Consent, ContentError, ContentIndex, ContentMode, ContentPlace, IndexRequest,
+    IndexRun, Removed, RequestState, Requested, Snippet, parse_snippet,
 };
 
 /// A daemon on `socket` that answers `replies` in turn, returning each request it read.
@@ -131,147 +130,6 @@ fn status_and_searches_speak_protocol_v1() {
         heard[2],
         json!({"cmd": "search", "query": "fox", "mode": "hybrid", "limit": 1})
     );
-}
-
-#[test]
-fn folders_index_with_progress_and_searches_keep_to_a_folder() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let socket = dir.path().join("media-index.sock");
-    let ok = |body: Value| {
-        let mut reply = json!({"protocol_version": 1, "ok": true});
-        let fields = body.as_object().expect("a reply body").clone();
-        reply.as_object_mut().expect("a reply").extend(fields);
-        reply
-    };
-    let served = daemon(
-        &socket,
-        vec![
-            ok(
-                json!({"roots": ["/srv/vault"], "counts": {"pdf": 2}, "total_files": 2,
-                "total_bytes": 900, "pending_files": 1, "pending_bytes": 400,
-                "estimated_seconds": 0.5}),
-            ),
-            // A daemon too old to say what is pending.
-            ok(json!({"counts": {"pdf": 2}, "total_files": 2, "total_bytes": 900})),
-            ok(json!({"state": "idle", "indexed": 1, "remaining": 0})),
-            ok(json!({
-                "indexing": {"state": "running", "indexed_files": 7, "roots": ["/srv/vault"],
-                    "counts_by_kind": {"pdf": 5, "audio": 2},
-                    "failed_paths": {"/srv/vault/broken.pdf": "not a PDF"},
-                    "runs": [{"roots": ["/srv/vault"], "state": "running", "total_files": 4,
-                        "total_bytes": 4000, "done_files": 1, "done_bytes": 250}]},
-                "gpu": {"gpu_resident": true},
-                "backend": {"model_id": "Qwen3-VL-Embedding-2B"}})),
-            ok(json!({"mode": "fts", "hits": []})),
-            ok(json!({"state": "paused"})),
-            ok(json!({"root_path": "/srv/vault"})),
-            json!({"protocol_version": 1, "ok": false,
-                "error": {"code": "busy", "message": "a request covers /srv/vault"}}),
-            json!({"protocol_version": 1, "ok": false,
-                "error": {"code": "invalid_request", "message": "not a folder"}}),
-        ],
-    );
-    let index = ContentIndex::at(&socket);
-    let vault = std::path::Path::new("/srv/vault");
-
-    let pending = ContentEstimate {
-        roots: vec![vault.into()],
-        total_files: 2,
-        total_bytes: 900,
-        pending_files: 1,
-        pending_bytes: 400,
-    };
-    assert_eq!(index.estimate(vault), Ok(pending.clone()));
-    // A daemon too old to say what is pending, or what it resolved.
-    let all = ContentEstimate {
-        roots: Vec::new(),
-        pending_files: 2,
-        pending_bytes: 900,
-        ..pending
-    };
-    assert_eq!(index.estimate(vault), Ok(all));
-    assert_eq!(index.index(vault), Ok(Indexed::Done));
-    let status = index.status().expect("status");
-    assert_eq!(
-        status.runs,
-        [IndexRun {
-            roots: vec![vault.into()],
-            total_files: 4,
-            total_bytes: 4000,
-            done_files: 1,
-            done_bytes: 250,
-            ..IndexRun::default()
-        }]
-    );
-    assert_eq!(
-        (status.counts_by_kind.get("pdf"), status.failed.len()),
-        (Some(&5), 1)
-    );
-    assert_eq!(
-        (status.model.as_deref(), status.gpu_resident),
-        (Some("Qwen3-VL-Embedding-2B"), Some(true))
-    );
-    assert_eq!(
-        index.search("fox", ContentMode::Exact, 20, Some(vault)),
-        Ok(Vec::new())
-    );
-    assert_eq!(index.pause(), Ok(()));
-    assert_eq!(index.remove_folder(vault), Ok(Removed::Done));
-    // A request covers the folder: kept, which is no failure.
-    assert_eq!(index.remove_folder(vault), Ok(Removed::Busy));
-    assert!(matches!(
-        index.remove_folder(vault),
-        Err(ContentError::Failed(detail)) if detail.contains("not a folder")
-    ));
-
-    let heard = served.join().expect("the daemon");
-    let folder = json!(["/srv/vault"]);
-    // No `excludes`: the daemon keeps a registered folder's own, and a folder inside one
-    // inherits them.
-    assert_eq!(heard[0], json!({"cmd": "estimate", "roots": folder}));
-    assert_eq!(heard[2], json!({"cmd": "index_folders", "roots": folder}));
-    assert_eq!(
-        heard[4],
-        json!({"cmd": "search", "query": "fox", "mode": "fts", "limit": 20, "roots": folder})
-    );
-    assert_eq!(heard[5], json!({"cmd": "pause"}));
-    assert_eq!(
-        heard[6],
-        json!({"cmd": "remove_root", "root": "/srv/vault"})
-    );
-}
-
-#[test]
-fn a_paused_daemon_keeps_the_request_and_lists_it_as_queued() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let socket = dir.path().join("media-index.sock");
-    let served = daemon(
-        &socket,
-        vec![
-            json!({"protocol_version": 1, "ok": true, "state": "paused"}),
-            json!({"protocol_version": 1, "ok": true, "indexing": {"state": "paused",
-                "indexed_files": 0, "queued": [["/srv/vault", "/srv/notes"]],
-                "runs": [{"roots": ["/srv/music"], "state": "running", "scanning": true,
-                    "total_files": 0, "total_bytes": 0, "done_files": 0, "done_bytes": 0}]}}),
-        ],
-    );
-    let index = ContentIndex::at(&socket);
-    let vault = std::path::Path::new("/srv/vault");
-    assert_eq!(index.index(vault), Ok(Indexed::Paused));
-    let status = index.status().expect("status");
-    assert_eq!(
-        status.queued,
-        [vec![vault.to_path_buf(), "/srv/notes".into()]]
-    );
-    assert_eq!(
-        status.runs,
-        [IndexRun {
-            roots: vec!["/srv/music".into()],
-            scanning: true,
-            ..IndexRun::default()
-        }]
-    );
-    served.join().expect("the daemon");
 }
 
 #[test]
@@ -479,8 +337,6 @@ fn a_folder_that_is_not_utf8_is_never_sent() {
     let index = ContentIndex::at(dir.path().join("absent.sock"));
     let folder = Path::new(OsStr::from_bytes(b"/srv/caf\xe9"));
     let failed = |result: Result<(), ContentError>| matches!(result, Err(ContentError::Failed(_)));
-    assert!(failed(index.estimate(folder).map(drop)));
-    assert!(failed(index.index(folder).map(drop)));
     assert!(failed(index.request_index(folder, 0, None).map(drop)));
     assert!(failed(
         index
