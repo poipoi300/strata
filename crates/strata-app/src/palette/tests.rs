@@ -2787,3 +2787,49 @@ fn an_open_folder_menu_follows_its_requests_and_a_refused_removal_says_so() {
         },
     );
 }
+
+#[test]
+fn a_folders_menu_closes_once_its_folder_leaves_the_index() {
+    use serde_json::json;
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_folders_menu_closes_once_its_folder_leaves_the_index",
+        |mut h| {
+            let folder = ready(&mut h);
+            let root = resolved(&folder);
+            let sockets = tempfile::tempdir().unwrap();
+            let socket = sockets.path().join("index.sock");
+            // The daemon indexes the folder until `removed`.
+            let removed = Arc::new(AtomicBool::new(false));
+            let (gone, shared) = (removed.clone(), root.clone());
+            let _daemon = FakeIndex::serve(&socket, move |request| match request["cmd"].as_str() {
+                Some("search") => json!({"mode": "fts", "hits": []}),
+                _ => {
+                    let roots = match gone.load(Ordering::SeqCst) {
+                        true => json!([]),
+                        false => json!([shared]),
+                    };
+                    json!({"indexing": {"state": "idle", "indexed_files": 1, "roots": roots}})
+                }
+            });
+            with_contents(&mut h, socket);
+            let folder_row = format!(":folder:{root}");
+            open_k(&mut h);
+            press(&mut h, Key::Text("i".into()), ctrl());
+            assert!(h.run_until(PATIENCE, |h| item(h, &folder_row).is_some()));
+            let at = ids(&h).iter().position(|id| *id == folder_row).unwrap();
+            rclick(&mut h, &format!("palette-option-{at}"));
+            assert!(h.app().palette.menu.is_open());
+
+            // Another window removes the folder from the index: its row goes, and its menu with
+            // it.
+            removed.store(true, Ordering::SeqCst);
+            assert!(h.run_until(PATIENCE, |h| {
+                item(h, &folder_row).is_none() && !h.app().palette.menu.is_open()
+            }));
+        },
+    );
+}

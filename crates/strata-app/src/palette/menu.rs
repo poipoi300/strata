@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::{
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+use std::{path::Path, rc::Rc};
 
 use rune::{El, Tx};
 use strata_components::{
@@ -71,11 +68,20 @@ fn folder_menu(app: &App, folder: &Path) -> MenuModel {
     MenuModel::new().section(Section::new([row]))
 }
 
-/// The index details were read again: an indexed folder's open menu follows them. Whether it
-/// changed.
+/// The index details were read again: an indexed folder's open menu follows them, and closes
+/// once its row is gone. Whether it changed.
 pub(super) fn follow(app: &mut App) -> bool {
-    let Some(folder) = open_folder(app) else {
+    let Some(MenuTarget::Other(target)) = app.palette.menu.target() else {
         return false;
+    };
+    let id = target.downcast_ref::<String>();
+    let Some(id) = id.filter(|id| super::stats::folder_row(id)).cloned() else {
+        return false;
+    };
+    let Some(folder) = super::stats::folder(app, &id) else {
+        // The folder left the index, in another window or another client.
+        app.palette.menu.close();
+        return true;
     };
     let model = folder_menu(app, &folder);
     if app.palette.menu.model() == Some(&model) {
@@ -83,14 +89,6 @@ pub(super) fn follow(app: &mut App) -> bool {
     }
     app.palette.menu.update_model(model);
     true
-}
-
-/// The indexed folder whose row's menu is open.
-fn open_folder(app: &App) -> Option<PathBuf> {
-    let Some(MenuTarget::Other(target)) = app.palette.menu.target() else {
-        return None;
-    };
-    super::stats::folder(app, target.downcast_ref::<String>()?)
 }
 
 fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {

@@ -216,6 +216,11 @@ pub(super) fn folder(app: &App, id: &str) -> Option<PathBuf> {
     stats.folders.get(id).cloned()
 }
 
+/// Whether `id` names an indexed folder's row, shown or not.
+pub(super) fn folder_row(id: &str) -> bool {
+    id.starts_with(FOLDER)
+}
+
 /// Whether an unfinished request covers the indexed `folder`, or lies in it.
 pub(super) fn busy_folder(app: &App, folder: &Path) -> bool {
     let stats = app.palette.contents.stats.as_ref();
