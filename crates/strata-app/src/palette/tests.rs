@@ -678,6 +678,8 @@ struct Daemon {
     shutting_down: u32,
     /// Asks to index left to refuse with an error.
     refusing: u32,
+    /// An alias each ask to index finds naming the other of two folders.
+    moving: Option<(std::path::PathBuf, [std::path::PathBuf; 2])>,
     /// The request that finishes one more file at each status read.
     ticking: Option<u64>,
     /// An identical request starts while the next ask with `confirm` is estimated, finding this
@@ -780,6 +782,19 @@ impl Daemon {
             (job.state, job.scanning, job.total, job.done) = ("waiting", true, (0, 0), (0, 0));
         }
         self.start_next();
+    }
+
+    /// The moving alias names the other folder.
+    fn flip(&mut self) {
+        let Some((alias, folders)) = &self.moving else {
+            return;
+        };
+        let to = match std::fs::read_link(alias) {
+            Ok(now) if now == folders[0] => &folders[1],
+            _ => &folders[0],
+        };
+        let _ = std::fs::remove_file(alias);
+        std::os::unix::fs::symlink(to, alias).unwrap();
     }
 
     fn restart(&mut self) {
@@ -918,6 +933,7 @@ impl Spec {
             crashy: false,
             shutting_down: 0,
             refusing: 0,
+            moving: None,
             ticking: None,
             racing: None,
         })))
@@ -949,6 +965,9 @@ impl Spec {
     fn answer(&self, request: &Request) -> serde_json::Value {
         use serde_json::json;
 
+        if request["cmd"] == "index_folders" {
+            self.with(Daemon::flip);
+        }
         let roots: Vec<String> = request["roots"]
             .as_array()
             .into_iter()
@@ -3354,6 +3373,52 @@ fn asks_cut_off_after_a_consent_reply_count_afresh() {
             );
             assert!(!fell.get());
             assert_eq!(asks(&daemon).len(), 6);
+        },
+    );
+}
+
+#[test]
+fn an_alias_that_keeps_moving_is_asked_about_at_the_consent_rows_pace() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "an_alias_that_keeps_moving_is_asked_about_at_the_consent_rows_pace",
+        |mut h| {
+            let folder = ready(&mut h);
+            let base = std::path::PathBuf::from(resolved(&folder));
+            let folders = [base.join("first"), base.join("second")];
+            let alias = base.join("alias");
+            let spec = Spec::new();
+            for big in &folders {
+                std::fs::create_dir_all(big).unwrap();
+                let name = big.to_string_lossy().into_owned();
+                spec.with(|d| d.left.insert(name, (2, super::indexing::LARGE + 1)));
+            }
+            std::os::unix::fs::symlink(&folders[0], &alias).unwrap();
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            list(&mut h, &alias);
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_some()));
+
+            // From then on, each ask finds the alias naming the other folder; the user agrees to
+            // both.
+            spec.with(|d| d.moving = Some((alias.clone(), folders.clone())));
+            press(&mut h, Key::Enter, Mods::default());
+            assert!(h.run_until(PATIENCE, |h| {
+                asks(&daemon).len() == 2 && item(h, ":index").is_some()
+            }));
+            press(&mut h, Key::Enter, Mods::default());
+
+            // Each answer names a folder agreed to that its ask didn't confirm: the folder is
+            // asked about again every 2 s, not at once.
+            assert!(h.run_until(PATIENCE, |_| asks(&daemon).len() >= 3));
+            let asked = asks(&daemon).len();
+            let pace = std::time::Duration::from_secs(3);
+            assert!(!h.run_until(pace, |_| asks(&daemon).len() > asked + 2));
+
+            // Once the alias stays, the request starts.
+            spec.with(|d| d.moving = None);
+            assert!(h.run_until(PATIENCE, |_| jobs(&spec) == [(1, "running")]));
         },
     );
 }

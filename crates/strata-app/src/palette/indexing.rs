@@ -186,14 +186,19 @@ impl Here {
                 self.retries = 0;
                 self.roots = Some(consent.roots.clone());
                 let roots = set(&consent.roots);
-                let confirmed = confirmed.is_some_and(|confirmed| set(confirmed) == roots);
+                let these = confirmed.is_some_and(|confirmed| set(confirmed) == roots);
                 // Agreed, here or in another window, to folders this ask didn't confirm: asked
-                // again, confirming them.
-                if agreed(&roots) && !confirmed {
+                // again, confirming them. An ask that confirmed others found the folder moved:
+                // while it keeps moving, it is asked about at the consent row's pace.
+                if agreed(&roots) && !these {
                     self.ask = true;
-                    return Some(Duration::ZERO);
+                    return Some(if confirmed.is_some() {
+                        WAITING
+                    } else {
+                        Duration::ZERO
+                    });
                 }
-                self.row_confirmed = confirmed;
+                self.row_confirmed = these;
                 self.state = Folder::Waiting {
                     files: consent.pending_files,
                     bytes: consent.pending_bytes,
