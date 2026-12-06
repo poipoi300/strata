@@ -182,6 +182,8 @@ impl Here {
         self.ask = false;
         match asked {
             Asked::Consent(consent) => {
+                // The daemon answered: whatever broke off before is over.
+                self.retries = 0;
                 self.roots = Some(consent.roots.clone());
                 let roots = set(&consent.roots);
                 let confirmed = confirmed.is_some_and(|confirmed| set(confirmed) == roots);
@@ -262,10 +264,12 @@ impl Here {
         }
     }
 
-    /// The opening's ask failed: asked again while the opening recovers a lost request, at most
-    /// [`RETRIES`] times in a row; otherwise the folder fails.
+    /// The opening's ask failed. The daemon not running while the opening recovers a lost
+    /// request is asked again, at most [`RETRIES`] times in a row: it may be restarting. An
+    /// answer it refused, or one Strata can't read, fails the folder.
     fn not_asked(&mut self, error: &ContentError) -> Option<Duration> {
-        if self.retries == 0 || self.retries >= RETRIES {
+        let restarting = matches!(error, ContentError::Offline(_)) && self.retries > 0;
+        if !restarting || self.retries >= RETRIES {
             self.state = Folder::Failed(failure(error));
             return None;
         }

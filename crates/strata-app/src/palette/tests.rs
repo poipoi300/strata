@@ -676,6 +676,8 @@ struct Daemon {
     /// Asks to index left to refuse as the daemon shuts down; after the last, it is back,
     /// restarted.
     shutting_down: u32,
+    /// Asks to index left to refuse with an error.
+    refusing: u32,
     /// The request that finishes one more file at each status read.
     ticking: Option<u64>,
     /// An identical request starts while the next ask with `confirm` is estimated, finding this
@@ -915,6 +917,7 @@ impl Spec {
             stale_answered: false,
             crashy: false,
             shutting_down: 0,
+            refusing: 0,
             ticking: None,
             racing: None,
         })))
@@ -1025,6 +1028,14 @@ impl Spec {
         });
         if shutting {
             return refused("shutting_down", "media-index is stopping");
+        }
+        let refusing = self.with(|daemon| {
+            let refusing = daemon.refusing > 0;
+            daemon.refusing = daemon.refusing.saturating_sub(1);
+            refusing
+        });
+        if refusing {
+            return refused("invalid_request", "not a folder");
         }
         self.wait_while(|daemon| daemon.hold_asks);
         let (reply, id, instance, crashy) = self.with(|daemon| {
@@ -3285,6 +3296,64 @@ fn consent_to_a_folder_holds_when_an_alias_names_it_again() {
                 asks(&daemon).last(),
                 Some(&ask_for(&alias, Some(&names[0])))
             );
+        },
+    );
+}
+
+#[test]
+fn a_refusal_after_a_cut_off_ask_fails_the_folder() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_refusal_after_a_cut_off_ask_fails_the_folder",
+        |mut h| {
+            let _folder = ready(&mut h);
+            // The first ask is cut off; the daemon refuses the next.
+            let spec = Spec::new();
+            spec.with(|d| (d.dropped, d.refusing) = (1, 1));
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, failed), "{:?}", folder_state(&h));
+            assert!(!h.run_until(POLLS, |_| asks(&daemon).len() > 2));
+            assert!(jobs(&spec).is_empty());
+        },
+    );
+}
+
+#[test]
+fn asks_cut_off_after_a_consent_reply_count_afresh() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "asks_cut_off_after_a_consent_reply_count_afresh",
+        |mut h| {
+            let folder = ready(&mut h);
+            let spec = Spec::new();
+            spec.with(|d| {
+                d.left
+                    .insert(resolved(&folder), (2, super::indexing::LARGE + 1));
+                d.dropped = 1;
+            });
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            let fell = std::cell::Cell::new(false);
+            open_k(&mut h);
+            // The first ask is cut off; the next asks the user.
+            assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_some()));
+
+            // The daemon restarts as the user agrees, cutting off as many asks as an opening
+            // asks again: the one after them starts the request.
+            spec.with(|d| d.dropped = 3);
+            press(&mut h, Key::Enter, Mods::default());
+            assert!(
+                h.run_until(PATIENCE, |h| {
+                    fell.set(fell.get() || failed(h));
+                    jobs(&spec) == [(1, "running")]
+                }),
+                "{:?}",
+                folder_state(&h)
+            );
+            assert!(!fell.get());
+            assert_eq!(asks(&daemon).len(), 6);
         },
     );
 }
