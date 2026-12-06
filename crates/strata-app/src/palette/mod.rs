@@ -26,10 +26,12 @@ use crate::{
 
 mod act;
 mod contents;
+mod indexing;
 mod jump;
 pub(crate) mod menu;
 mod roots;
 mod search;
+mod stats;
 mod thumbs;
 mod visits;
 
@@ -157,6 +159,9 @@ impl Part for Palette {
         let open = app.palette.state.is_open();
         if open {
             app.palette.state.tick();
+            if app.palette.contents_open {
+                contents::poll(app, tx);
+            }
         }
         let thumbs = thumbs::poll(app, clock, tx);
         restore_after_close(app, open, tx) | thumbs
@@ -284,6 +289,11 @@ fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {
     })
     .new_tab_keys(Vec::new())
     .switch_keys(switch_keys(app))
+    .info_keys(
+        crate::shortcuts::binding_chord(stats::INFO_KEY)
+            .into_iter()
+            .collect(),
+    )
     .middle_click_opens(false)
     .reduced_motion(frame.cx.is_reduced_motion())
     .field_menu(false)
@@ -306,6 +316,9 @@ fn toggle(app: &mut App, _: &Call<'_>, tx: &mut Tx) -> Outcome {
         leave_location_edit(app, tx);
         app.palette.search = search::Snapshot::capture(app);
         app.palette.contents_open = switchable(app) && shell::preferences(app).search_contents;
+        if app.palette.contents_open {
+            contents::opened(app);
+        }
     }
     let polled = app.palette.state.toggle(global_mode(app));
     route(app, polled, tx);
@@ -360,7 +373,7 @@ pub(crate) fn sync_preferences(app: &mut App, tx: &mut Tx) {
     }
     if app.palette.contents_open && !switchable(app) {
         search_in(app, false, tx);
-    } else {
+    } else if app.palette.contents.stats.is_none() {
         let _ = app.palette.state.set_hints(global_mode(app).hints);
     }
 }
@@ -371,6 +384,7 @@ fn search_in(app: &mut App, to_contents: bool, tx: &mut Tx) {
         app.palette.session.cancel();
         app.palette.found.clear();
         thumbs::clear(app);
+        contents::opened(app);
     } else {
         contents::stop(app);
     }
@@ -455,7 +469,12 @@ fn heard(app: &mut App, intent: PaletteIntent, tx: &mut Tx) {
             contents::asked(app, query.generation, &query.text, tx);
         }
         PaletteIntent::Query(query) => search::asked(app, &query),
+        PaletteIntent::Switch if app.palette.contents.stats.is_some() => {
+            stats::close(app, None, tx);
+        }
         PaletteIntent::Switch => switch(app, tx),
+        PaletteIntent::Info => stats::toggle(app, tx),
+        PaletteIntent::Act { id } => contents::act(app, &id, tx),
         PaletteIntent::Open { id, .. } => act::open(app, &id, tx),
         PaletteIntent::Reveal { id } => act::reveal(app, &id, tx),
         PaletteIntent::ResultMenu { id, at } => menu::open(app, &id, at),

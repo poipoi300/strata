@@ -7,6 +7,13 @@ use strata_fs::services::content_search::ContentHit;
 use crate::{App, filter, preview, shell};
 
 pub(super) fn open(app: &mut App, id: &str, tx: &mut Tx) {
+    if let Some(folder) = super::stats::folder(app, id) {
+        shell::publish(app);
+        preview::clear_search_target(app, tx);
+        app.browser.navigate(Location::local(folder));
+        shell::settle(app, tx);
+        return;
+    }
     if let Some(hit) = app.palette.contents.hits.get(id).cloned() {
         open_hit(app, hit, tx);
         return;

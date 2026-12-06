@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 use rune::{Key, Mods, Tx};
-use strata_components::{search_palette::Hint, thumbnails::State};
+use strata_components::{
+    search_palette::{Hint, PaletteItem, RowKind},
+    thumbnails::State,
+};
 use strata_core::{i18n::tr, model::Location};
 use strata_kit::icons::IconName;
 
@@ -541,66 +544,51 @@ fn search_palette_thumbnails_preferences_scroll_cancellation_and_worn_race() {
     );
 }
 
-/// A stand-in `media-index` on `socket`: status says idle, an exact search finds one PDF page,
-/// and a hybrid search adds another page of that PDF, another passage of the first page and an
-/// audio passage. For `slow`, the exact search answers late and the hybrid one fails; for
-/// `gone`, the daemon goes away (its socket with it) while it answers the exact search.
+type Request = serde_json::Value;
+
+/// A stand-in `media-index` on `socket`: each request, on its own thread, gets `answer`'s
+/// reply (an `ok` one unless it says otherwise), or none when that is null.
 struct FakeIndex {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    heard: std::sync::Arc<std::sync::Mutex<Vec<Request>>>,
 }
 
 impl FakeIndex {
-    fn serve(socket: &std::path::Path, pdf: std::path::PathBuf, audio: std::path::PathBuf) -> Self {
+    fn serve(
+        socket: &std::path::Path,
+        answer: impl Fn(&Request) -> serde_json::Value + Send + Sync + 'static,
+    ) -> Self {
         use std::io::{BufRead, BufReader, Write};
-        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex, atomic::Ordering};
 
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
-        let socket = socket.to_path_buf();
         listener.set_nonblocking(true).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopped = stop.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let (stopped, log, answer) = (stop.clone(), heard.clone(), Arc::new(answer));
         let thread = std::thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;
                 };
-                let (pdf, audio, socket) = (pdf.clone(), audio.clone(), socket.clone());
+                let (log, answer) = (log.clone(), answer.clone());
                 std::thread::spawn(move || {
                     stream.set_nonblocking(false).unwrap();
                     let mut line = String::new();
                     BufReader::new(stream.try_clone().unwrap())
                         .read_line(&mut line)
                         .unwrap();
-                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                    let slow = request["query"] == "slow";
-                    if slow && request["mode"] == "hybrid" {
-                        let failure = serde_json::json!({"protocol_version": 1, "ok": false,
-                        "error": {"code": "backend_unavailable", "message": "no encoder"}});
-                        let _ = writeln!(stream, "{failure}");
+                    let request: Request = serde_json::from_str(&line).unwrap();
+                    log.lock().unwrap().push(request.clone());
+                    let mut reply = answer(&request);
+                    if reply.is_null() {
                         return;
                     }
-                    if request["query"] == "gone" {
-                        std::fs::remove_file(&socket).unwrap();
-                    }
-                    if slow || request["query"] == "gone" {
-                        std::thread::sleep(std::time::Duration::from_millis(700));
-                    }
-                    let page = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.9,
-                    "page": 4, "snippet": "the <mark>quarterly</mark> figures"});
-                    let later = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.8,
-                    "page": 9, "snippet": "<mark>quarterly</mark> outlook"});
-                    let again = serde_json::json!({"path": pdf, "kind": "pdf", "score": 0.75,
-                    "page": 4, "snippet": "last <mark>quarterly</mark> report"});
-                    let passage = serde_json::json!({"path": audio, "kind": "audio", "score": 0.7,
-                    "time_range": [85.0, 115.0], "snippet": "about the <mark>quarterly</mark> call"});
-                    let hits = match request["mode"].as_str() {
-                        Some("hybrid") => vec![page.clone(), later, again, passage],
-                        _ => vec![page],
-                    };
-                    let reply = serde_json::json!({"protocol_version": 1, "ok": true,
-                    "indexing": {"state": "idle", "indexed_files": 2}, "hits": hits});
+                    let fields = reply.as_object_mut().unwrap();
+                    fields.insert("protocol_version".into(), 1.into());
+                    fields.entry("ok").or_insert(true.into());
                     let _ = writeln!(stream, "{reply}");
                 });
             }
@@ -608,7 +596,14 @@ impl FakeIndex {
         Self {
             stop,
             thread: Some(thread),
+            heard,
         }
+    }
+
+    /// The requests heard with command `cmd`, in order.
+    fn heard(&self, cmd: &str) -> Vec<Request> {
+        let heard = self.heard.lock().unwrap();
+        heard.iter().filter(|r| r["cmd"] == cmd).cloned().collect()
     }
 }
 
@@ -621,8 +616,71 @@ impl Drop for FakeIndex {
     }
 }
 
+/// Status says idle and the folder is indexed; an exact search finds one PDF page, and a hybrid
+/// search adds another page of that PDF, another passage of the first page and an audio
+/// passage, in the folder as anywhere. For `slow`, the exact search answers late and the hybrid
+/// one fails; for `gone`, the daemon goes away (its socket with it) while it answers the exact
+/// search anywhere.
+fn quarterly(
+    socket: std::path::PathBuf,
+    pdf: std::path::PathBuf,
+    audio: std::path::PathBuf,
+) -> impl Fn(&Request) -> serde_json::Value + Send + Sync {
+    use serde_json::json;
+
+    move |request| {
+        match request["cmd"].as_str() {
+            Some("status") => return json!({"indexing": {"state": "idle", "indexed_files": 2}}),
+            Some("estimate") => {
+                return json!({"total_files": 2, "total_bytes": 2,
+                    "pending_files": 0, "pending_bytes": 0});
+            }
+            _ => {}
+        }
+        let slow = request["query"] == "slow";
+        if slow && request["mode"] == "hybrid" {
+            return json!({"ok": false,
+                "error": {"code": "backend_unavailable", "message": "no encoder"}});
+        }
+        let gone = request["query"] == "gone" && request.get("roots").is_none();
+        if gone {
+            let _ = std::fs::remove_file(&socket);
+        }
+        if slow || gone {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
+        let page = json!({"path": pdf, "kind": "pdf", "score": 0.9,
+        "page": 4, "snippet": "the <mark>quarterly</mark> figures"});
+        let later = json!({"path": pdf, "kind": "pdf", "score": 0.8,
+        "page": 9, "snippet": "<mark>quarterly</mark> outlook"});
+        let again = json!({"path": pdf, "kind": "pdf", "score": 0.75,
+        "page": 4, "snippet": "last <mark>quarterly</mark> report"});
+        let passage = json!({"path": audio, "kind": "audio", "score": 0.7,
+        "time_range": [85.0, 115.0], "snippet": "about the <mark>quarterly</mark> call"});
+        let hits = match request["mode"].as_str() {
+            Some("hybrid") => vec![page.clone(), later, again, passage],
+            _ => vec![page],
+        };
+        json!({"indexing": {"state": "idle", "indexed_files": 2}, "hits": hits})
+    }
+}
+
 fn contents_open(h: &Offscreen) -> bool {
     h.app().palette.contents_open
+}
+
+/// The result rows shown, without the headings and actions around them.
+fn results(state: &strata_components::search_palette::PaletteState) -> Vec<PaletteItem> {
+    let items = state
+        .items()
+        .iter()
+        .filter(|item| item.kind == RowKind::Result);
+    items.cloned().collect()
+}
+
+fn ids(h: &Offscreen) -> Vec<String> {
+    let items = h.app().palette.state.items().iter();
+    items.map(|item| item.id.clone()).collect()
 }
 
 #[test]
@@ -644,7 +702,8 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
             }
             let sockets = tempfile::tempdir().unwrap();
             let socket = sockets.path().join("index.sock");
-            let _daemon = FakeIndex::serve(&socket, pdf.clone(), audio.clone());
+            let served = (socket.clone(), pdf.clone(), audio.clone());
+            let _daemon = FakeIndex::serve(&socket, quarterly(served.0, served.1, served.2));
             let served = socket.clone();
             h.runtime()
                 .update(move |a, _| a.palette.contents.use_socket(served));
@@ -668,8 +727,10 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
             press(&mut h, Key::Tab, Mods::default());
             assert!(contents_open(&h) && shell::preferences(h.app()).search_contents);
             assert_eq!(focused(&mut h).as_deref(), Some("palette-field"));
-            settle(&mut h, Some(4));
-            let items = h.app().palette.state.items().to_vec();
+            // The folder's results come under its heading; nothing lies elsewhere.
+            settle(&mut h, Some(5));
+            assert_eq!(h.app().palette.state.items()[0].id, ":here");
+            let items = results(&h.app().palette.state);
             let badges: Vec<_> = items.iter().map(|i| i.badge.clone()).collect();
             assert_eq!(
                 badges,
@@ -704,7 +765,7 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
             open_k(&mut h);
             assert!(contents_open(&h));
             type_q(&mut h, "quarterly");
-            settle(&mut h, Some(4));
+            settle(&mut h, Some(5));
             press(&mut h, Key::Enter, Mods::default());
             assert!(h.run_until(PATIENCE, |h| !h.app().palette.state.is_open()
                 && view::browser_holds(h).0 == ["report.pdf"]));
@@ -716,7 +777,7 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
             assert!(h.run_until(PATIENCE, |h| {
                 let state = &h.app().palette.state;
                 !state.busy()
-                    && state.items().len() == 1
+                    && results(state).len() == 1
                     && state
                         .partial()
                         .is_some_and(|why| why.contains("no encoder"))
@@ -773,7 +834,7 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
             assert!(h.run_until(PATIENCE, |h| {
                 let state = &h.app().palette.state;
                 !state.busy()
-                    && state.items().len() == 1
+                    && results(state).len() == 1
                     && state
                         .partial()
                         .is_some_and(|why| why.contains("not running"))
@@ -800,6 +861,383 @@ fn ctrl_k_contents_mode_switches_with_tab_and_opens_hits_at_their_place() {
                         offline.clone(),
                     ))
             }));
+        },
+    );
+}
+
+/// A daemon over `folder`: status reports a run while it indexes; the estimate leaves `left`
+/// bytes in two files to index until indexing ends, or always for `still`; indexing ends once
+/// `released`. A search finds `here` passages in the folder it is sent, and anywhere finds two
+/// of the folder's and one in another folder.
+struct Folder {
+    folder: String,
+    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    left: u64,
+    still: bool,
+    here: usize,
+}
+
+impl Folder {
+    fn answer(self) -> impl Fn(&Request) -> serde_json::Value + Send + Sync {
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+
+        let indexing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        move |request| {
+            let released = self.released.load(Ordering::SeqCst);
+            match request["cmd"].as_str() {
+                Some("status") => {
+                    let runs = match indexing.load(Ordering::SeqCst) && !released {
+                        true => json!([{"roots": [self.folder],
+                            "state": "running", "total_files": 2, "total_bytes": 900,
+                            "done_files": 1, "done_bytes": 400}]),
+                        false => json!([]),
+                    };
+                    json!({"indexing": {"state": "idle", "indexed_files": 2, "runs": runs}})
+                }
+                Some("estimate") => {
+                    let left = if released && !self.still {
+                        0
+                    } else {
+                        self.left
+                    };
+                    json!({"total_files": 2, "total_bytes": left,
+                        "pending_files": u64::from(left > 0) * 2, "pending_bytes": left})
+                }
+                Some("index_folders") => {
+                    indexing.store(true, Ordering::SeqCst);
+                    while !self.released.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    indexing.store(false, Ordering::SeqCst);
+                    json!({"state": "idle", "indexed": 2, "remaining": 0})
+                }
+                Some("search") => {
+                    let hit = |path: String| {
+                        json!({"path": path, "kind": "text", "score": 0.5,
+                            "snippet": "the <mark>quarterly</mark> figures"})
+                    };
+                    let hits: Vec<_> = match request["roots"][0].as_str() {
+                        Some(folder) => (0..self.here)
+                            .map(|n| hit(format!("{folder}/note{n}.md")))
+                            .collect(),
+                        None => {
+                            let folder = &self.folder;
+                            let mut hits: Vec<_> = (0..2)
+                                .map(|n| hit(format!("{folder}/note{n}.md")))
+                                .collect();
+                            hits.push(hit("/elsewhere/notes.md".to_owned()));
+                            hits
+                        }
+                    };
+                    json!({"mode": "fts", "hits": hits})
+                }
+                _ => json!({}),
+            }
+        }
+    }
+}
+
+/// Ctrl+K in `h` opens in Contents mode, asking the daemon on `socket`.
+fn with_contents(h: &mut Offscreen, socket: std::path::PathBuf) {
+    h.runtime().update(move |a, _| {
+        a.palette.contents.use_socket(socket);
+        shell::saved(a).change(|s| {
+            s.content_search = true;
+            s.search_contents = true;
+        });
+    });
+}
+
+fn item(h: &Offscreen, id: &str) -> Option<PaletteItem> {
+    let items = h.app().palette.state.items();
+    items.iter().find(|item| item.id == id).cloned()
+}
+
+/// `folder` as media-index stores it.
+fn resolved(folder: &tempfile::TempDir) -> String {
+    let path = std::fs::canonicalize(folder.path()).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn ctrl_k_contents_indexes_its_folder_and_lists_the_folders_results_first() {
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+    use strata_components::search_palette::Phase;
+    use strata_fs::services::content_search::IndexRun;
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "ctrl_k_contents_indexes_its_folder_and_lists_the_folders_results_first",
+        |mut h| {
+            let folder = ready(&mut h);
+            let sockets = tempfile::tempdir().unwrap();
+            let socket = sockets.path().join("index.sock");
+            let released = Arc::new(AtomicBool::new(false));
+            let daemon = FakeIndex::serve(
+                &socket,
+                Folder {
+                    folder: resolved(&folder),
+                    released: released.clone(),
+                    left: 900,
+                    still: false,
+                    here: 10,
+                }
+                .answer(),
+            );
+            with_contents(&mut h, socket);
+
+            // 1. Ctrl+K indexes the folder the column lists, and its heading says how far it
+            // has got in files and bytes.
+            open_k(&mut h);
+            assert!(contents_open(&h));
+            let run = IndexRun {
+                roots: vec![resolved(&folder).into()],
+                total_files: 2,
+                total_bytes: 900,
+                done_files: 1,
+                done_bytes: 400,
+            };
+            let shown = rust_i18n::t!(
+                "Indexing %{progress}",
+                progress = super::indexing::progress(&run)
+            );
+            assert!(
+                h.run_until(PATIENCE, |h| item(h, ":here").is_some_and(|here| {
+                    here.detail == shown
+                        && matches!(here.kind,
+                        RowKind::Heading { progress: Some(p) } if (p - 4.0 / 9.0).abs() < 1e-3)
+                }))
+            );
+            // Until something is typed, a note under it says what to do.
+            assert_eq!(ids(&h), [":here", ":type"]);
+            let indexed = daemon.heard("index_folders");
+            assert_eq!(indexed.len(), 1);
+            assert_eq!(indexed[0]["roots"], serde_json::json!([resolved(&folder)]));
+
+            // 2. The folder's first eight results come first, then the rest anywhere else,
+            // each with its path for the passage pane.
+            type_q(&mut h, "quarterly");
+            assert!(h.run_until(PATIENCE, |h| item(h, ":elsewhere").is_some()));
+            let notes = |range: std::ops::Range<usize>| {
+                range.map(|n| format!("{}/note{n}.md#", resolved(&folder)))
+            };
+            let mut expected = vec![":here".to_owned()];
+            expected.extend(notes(0..8));
+            expected.extend([":more", ":elsewhere", "/elsewhere/notes.md#"].map(str::to_owned));
+            assert_eq!(ids(&h), expected);
+            let first = &results(&h.app().palette.state)[0];
+            assert_eq!(
+                first.path.as_deref(),
+                Some(&*format!("{}/note0.md", resolved(&folder)))
+            );
+            let mode = h.app().palette.state.mode().cloned().unwrap();
+            assert_eq!(
+                (mode.details, mode.info),
+                (Some(tr("Passage")), Some(tr("Index details")))
+            );
+            let searched = daemon.heard("search");
+            assert!(
+                searched
+                    .iter()
+                    .any(|r| r["roots"] == serde_json::json!([resolved(&folder)]))
+            );
+
+            // 3. Enter on "Show 2 more" shows the folder's other results, and the palette stays.
+            for _ in 0..8 {
+                press(&mut h, Key::Down, Mods::default());
+            }
+            assert_eq!(
+                h.app()
+                    .palette
+                    .state
+                    .highlighted_item()
+                    .map(|i| i.id.clone()),
+                Some(":more".to_owned())
+            );
+            press(&mut h, Key::Enter, Mods::default());
+            assert!(h.app().palette.state.is_open());
+            assert!(h.run_until(PATIENCE, |h| results(&h.app().palette.state).len() == 11));
+
+            // 4. Once the folder is indexed, its heading's progress goes and the query is
+            // searched again.
+            let before = daemon.heard("search").len();
+            released.store(true, Ordering::SeqCst);
+            assert!(h.run_until(PATIENCE, |h| {
+                item(h, ":here").is_some_and(|here| {
+                    here.detail.is_empty() && here.kind == RowKind::Heading { progress: None }
+                }) && daemon.heard("search").len() > before
+            }));
+            close_k(&mut h);
+
+            // 5. Opened again over the indexed folder, an empty query says what to type.
+            open_k(&mut h);
+            let words = tr("Type to search inside files indexed by media-index");
+            assert!(h.run_until(PATIENCE, |h| {
+                h.app().palette.state.phase() == Some(Phase::NoResults(words.clone()))
+                    && daemon.heard("estimate").len() == 2
+            }));
+            idle(&mut h);
+            assert_eq!(daemon.heard("index_folders").len(), 1);
+        },
+    );
+}
+
+#[test]
+fn a_large_folder_waits_until_the_user_agrees_once_a_session() {
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_large_folder_waits_until_the_user_agrees_once_a_session",
+        |mut h| {
+            let folder = ready(&mut h);
+            let sockets = tempfile::tempdir().unwrap();
+            let socket = sockets.path().join("index.sock");
+            let released = Arc::new(AtomicBool::new(true));
+            let left = super::indexing::LARGE + 1;
+            let daemon = FakeIndex::serve(
+                &socket,
+                Folder {
+                    folder: resolved(&folder),
+                    released: released.clone(),
+                    left,
+                    still: true,
+                    here: 1,
+                }
+                .answer(),
+            );
+            with_contents(&mut h, socket);
+
+            // 1. More than 30 GB to index waits, saying so, with the action to start.
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_some()));
+            assert_eq!(item(&h, ":here").map(|i| i.detail), Some(tr("Not indexed")));
+            let agree = item(&h, ":index").unwrap();
+            assert_eq!(agree.kind, RowKind::Action);
+            assert!(agree.label.contains(&strata_core::i18n::file_size(left)));
+            idle(&mut h);
+            assert!(daemon.heard("index_folders").is_empty());
+
+            // 2. Enter on it starts indexing, and the palette stays.
+            released.store(false, Ordering::SeqCst);
+            press(&mut h, Key::Enter, Mods::default());
+            assert!(h.app().palette.state.is_open());
+            assert!(
+                h.run_until(PATIENCE, |h| daemon.heard("index_folders").len() == 1
+                    && item(h, ":index").is_none())
+            );
+            released.store(true, Ordering::SeqCst);
+            close_k(&mut h);
+
+            // 3. Agreed once, the folder indexes without asking again this session.
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |_| daemon.heard("index_folders").len() == 2));
+            assert!(item(&h, ":index").is_none());
+        },
+    );
+}
+
+#[test]
+fn index_details_show_in_place_of_results_and_go_back_to_the_search() {
+    use serde_json::json;
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "index_details_show_in_place_of_results_and_go_back_to_the_search",
+        |mut h| {
+            let folder = ready(&mut h);
+            let root = resolved(&folder);
+            let sockets = tempfile::tempdir().unwrap();
+            let socket = sockets.path().join("index.sock");
+            let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let state = paused.clone();
+            let shared = root.clone();
+            let daemon = FakeIndex::serve(&socket, move |request| {
+                use std::sync::atomic::Ordering;
+                match request["cmd"].as_str() {
+                    Some("pause") => state.store(true, Ordering::SeqCst),
+                    Some("estimate") => {
+                        return json!({"total_files": 1, "total_bytes": 1,
+                            "pending_files": 0, "pending_bytes": 0});
+                    }
+                    Some("search") => return json!({"mode": "fts", "hits": []}),
+                    _ => {}
+                }
+                let word = if state.load(Ordering::SeqCst) {
+                    "paused"
+                } else {
+                    "idle"
+                };
+                json!({"indexing": {"state": word, "indexed_files": 7, "roots": [shared],
+                        "counts_by_kind": {"pdf": 5, "audio": 2},
+                        "failed_paths": {"/x/broken.pdf": "not a PDF"}, "runs": []},
+                    "gpu": {"gpu_resident": false}, "backend": {"model_id": "Model-2B"}})
+            });
+            with_contents(&mut h, socket);
+            let details = |h: &Offscreen| {
+                let mode = h.app().palette.state.mode();
+                mode.is_some_and(|mode| mode.title == tr("Index details"))
+            };
+            let typed = |h: &Offscreen| h.app().palette.state.edit.text.clone();
+
+            // 1. Ctrl+I shows the details, the field empty, and Ctrl+I again the search, with
+            // its query.
+            open_k(&mut h);
+            type_q(&mut h, "quar");
+            press(&mut h, Key::Text("i".into()), ctrl());
+            assert!(details(&h) && typed(&h).is_empty());
+            let folder_row = format!(":folder:{root}");
+            assert!(h.run_until(PATIENCE, |h| item(h, &folder_row).is_some()));
+            let state = item(&h, ":state").unwrap();
+            assert_eq!(
+                state.detail,
+                [tr("Idle"), "Model-2B".to_owned(), tr("Model not loaded")].join(" · ")
+            );
+            let kinds = ids(&h).into_iter().filter(|id| id.starts_with(":kind:"));
+            assert_eq!(kinds.collect::<Vec<_>>(), [":kind:pdf", ":kind:audio"]);
+            assert!(item(&h, ":failed:/x/broken.pdf").is_some_and(|i| i.detail == "not a PDF"));
+            press(&mut h, Key::Text("i".into()), ctrl());
+            assert!(!details(&h) && contents_open(&h));
+            assert_eq!(typed(&h), "quar");
+
+            // 2. Enter pauses indexing, and the details say so.
+            press(&mut h, Key::Text("i".into()), ctrl());
+            assert!(h.run_until(PATIENCE, |h| item(h, ":pause").is_some()));
+            assert_eq!(
+                h.app()
+                    .palette
+                    .state
+                    .highlighted_item()
+                    .map(|i| i.id.clone()),
+                Some(":pause".to_owned())
+            );
+            press(&mut h, Key::Enter, Mods::default());
+            assert!(h.run_until(PATIENCE, |h| item(h, ":resume").is_some()));
+            assert_eq!(daemon.heard("pause").len(), 1);
+
+            // 3. A folder's menu removes it from the index.
+            let at = ids(&h).iter().position(|id| *id == folder_row).unwrap();
+            rclick(&mut h, &format!("palette-option-{at}"));
+            assert!(h.app().palette.menu.is_open());
+            let (x, y) = middle(&h, "palette-menu-item-remove-from-index");
+            h.runtime().pointer_move(x, y);
+            h.runtime().pointer_down(x, y);
+            h.runtime().pointer_up(x, y);
+            assert!(h.run_until(PATIENCE, |_| !daemon.heard("remove_root").is_empty()));
+            assert_eq!(daemon.heard("remove_root")[0]["root"], json!(root));
+
+            // 4. Typing goes back to the search, for what was typed; so does Tab.
+            type_q(&mut h, "x");
+            assert!(!details(&h) && contents_open(&h));
+            assert_eq!(typed(&h), "x");
+            press(&mut h, Key::Text("i".into()), ctrl());
+            press(&mut h, Key::Tab, Mods::default());
+            assert!(!details(&h) && contents_open(&h));
+            assert_eq!(typed(&h), "x");
         },
     );
 }
