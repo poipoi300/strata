@@ -35,6 +35,9 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const ESTIMATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// `index_folders` answers when the folder is indexed, which takes as long as its files do.
 const INDEX_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// `index_folders` with `confirm` first walks the whole folder and checks each file against the
+/// index.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024;
 /// The most hits one search asks for (`search`'s `limit`).
 pub const MAX_CONTENT_HITS: usize = 200;
@@ -102,21 +105,28 @@ pub struct ContentStatus {
     pub counts_by_kind: BTreeMap<String, u64>,
     /// Files that failed to index, with why.
     pub failed: Vec<(PathBuf, String)>,
-    /// The indexing requests running now.
+    /// The indexing requests running now, or waiting their turn.
     pub runs: Vec<IndexRun>,
     /// The folders of each request waiting for `resume`, paused before it could run.
     pub queued: Vec<Vec<PathBuf>>,
+    /// The requests `index_folders` made that have not ended, and those that ended in the last
+    /// minutes, in id order.
+    pub requests: Vec<IndexRequest>,
+    /// The daemon process, fixed for its life: a request id from another is gone. Empty from a
+    /// daemon too old to say.
+    pub instance: String,
     /// The embedding model.
     pub model: Option<String>,
     /// Whether the model is loaded on the GPU.
     pub gpu_resident: Option<bool>,
 }
 
-/// One running indexing request: the files it found to index, and those it has finished.
+/// An indexing request's folders, as the daemon resolved them, with the files it found to index
+/// and those it has finished.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexRun {
     pub roots: Vec<PathBuf>,
-    /// Still walking its folders: its totals are not known yet.
+    /// Waiting its turn or still walking its folders: its totals are not known yet.
     pub scanning: bool,
     pub total_files: u64,
     pub total_bytes: u64,
@@ -135,6 +145,106 @@ pub struct ContentEstimate {
     /// New or changed files: what indexing the folder would process now.
     pub pending_files: u64,
     pub pending_bytes: u64,
+}
+
+/// A request `index_folders` made, as [`ContentStatus::requests`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexRequest {
+    /// Unique within the daemon's [`ContentStatus::instance`].
+    pub id: u64,
+    pub state: RequestState,
+    /// Its folders and progress; while paused, as they stood when it paused.
+    pub run: IndexRun,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestState {
+    /// Waiting for older requests.
+    Waiting,
+    /// Walking its folders, or indexing.
+    Running,
+    /// Queued by a pause until `resume`.
+    Paused,
+    /// Ended normally, with nothing to do among them.
+    Done,
+    /// Ended with an error.
+    Failed,
+}
+
+impl RequestState {
+    fn parse(state: &str) -> Option<Self> {
+        Some(match state {
+            "waiting" => Self::Waiting,
+            "running" => Self::Running,
+            "paused" => Self::Paused,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            _ => return None,
+        })
+    }
+
+    /// Waiting, running or paused.
+    pub fn unfinished(self) -> bool {
+        matches!(self, Self::Waiting | Self::Running | Self::Paused)
+    }
+}
+
+/// Why the daemon asks the user before indexing a folder, gravest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caution {
+    /// The whole file system.
+    Root,
+    /// The user's home folder.
+    Home,
+    /// A network share.
+    Network,
+    /// More to index than the client allowed.
+    Size,
+}
+
+impl Caution {
+    fn parse(why: &str) -> Option<Self> {
+        Some(match why {
+            "root" => Self::Root,
+            "home" => Self::Home,
+            "network" => Self::Network,
+            "size" => Self::Size,
+            _ => return None,
+        })
+    }
+}
+
+/// How the daemon answered a request to index a folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// It asks the user first: nothing started.
+    Consent(Consent),
+    /// The request indexing the folder, made now or already there.
+    Request(Requested),
+}
+
+/// What the daemon would index, and why it asks the user first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Consent {
+    /// Gravest first; only those Strata knows.
+    pub why: Vec<Caution>,
+    /// The folders as the daemon resolved them: what the user agrees to.
+    pub roots: Vec<PathBuf>,
+    pub pending_files: u64,
+    pub pending_bytes: u64,
+}
+
+/// The request indexing a folder: followed by its id in [`ContentStatus::requests`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Requested {
+    pub id: u64,
+    pub state: RequestState,
+    /// The request's folders, as the daemon resolved them.
+    pub roots: Vec<PathBuf>,
+    /// What was left to index when a new request was made; none for one already there.
+    pub pending_files: Option<u64>,
 }
 
 /// How a request to forget a folder ended.
@@ -240,11 +350,35 @@ impl ContentIndex {
         let request = Request::IndexFolders {
             roots: vec![wire_path(folder)?],
         };
-        let reply: IndexReply = self.ask(&request, INDEX_TIMEOUT)?;
+        let reply: IndexedReply = self.ask(&request, INDEX_TIMEOUT)?;
         Ok(match reply.state.as_deref() {
             Some("paused") => Indexed::Paused,
             _ => Indexed::Done,
         })
+    }
+
+    /// Asks the daemon to index `folder` in the background, answering at once with the request,
+    /// new or joined, that [`ContentStatus::requests`] follows. With more than `above_bytes` to
+    /// index, a home folder, the root or a network share, the daemon first asks for consent,
+    /// unless `confirmed` names the folders it resolves `folder` to; it walks the folder to tell,
+    /// so it can take a while. The daemon keeps `folder` as one of its own folders.
+    pub fn request_index(
+        &self,
+        folder: &Path,
+        above_bytes: u64,
+        confirmed: Option<&[PathBuf]>,
+    ) -> Result<Asked, ContentError> {
+        let confirmed_roots = confirmed
+            .map(|roots| roots.iter().map(|root| wire_path(root)).collect())
+            .transpose()?;
+        let request = Request::StartIndexing {
+            roots: vec![wire_path(folder)?],
+            wait: false,
+            confirm: Confirm { above_bytes },
+            confirmed_roots,
+        };
+        let reply: IndexReply = self.ask(&request, REQUEST_TIMEOUT)?;
+        reply.into_asked()
     }
 
     /// Pauses indexing between files.
@@ -405,11 +539,24 @@ enum Request<'a> {
     IndexFolders {
         roots: Vec<String>,
     },
+    #[serde(rename = "index_folders")]
+    StartIndexing {
+        roots: Vec<String>,
+        wait: bool,
+        confirm: Confirm,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirmed_roots: Option<Vec<String>>,
+    },
     Pause,
     Resume,
     RemoveRoot {
         root: String,
     },
+}
+
+#[derive(Serialize)]
+struct Confirm {
+    above_bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -452,6 +599,12 @@ impl StatusReply {
                 .into_iter()
                 .map(|roots| roots.into_iter().map(PathBuf::from).collect())
                 .collect(),
+            requests: indexing
+                .requests
+                .into_iter()
+                .filter_map(WireRequest::into_request)
+                .collect(),
+            instance: indexing.instance,
             model: self.backend.map(|backend| backend.model_id),
             gpu_resident: self.gpu.map(|gpu| gpu.gpu_resident),
         }
@@ -472,6 +625,10 @@ struct WireIndexing {
     runs: Vec<WireRun>,
     #[serde(default)]
     queued: Vec<Vec<String>>,
+    #[serde(default)]
+    requests: Vec<WireRequest>,
+    #[serde(default)]
+    instance: String,
 }
 
 #[derive(Deserialize)]
@@ -500,6 +657,28 @@ impl WireRun {
             done_files: self.done_files,
             done_bytes: self.done_bytes,
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct WireRequest {
+    request: u64,
+    state: String,
+    #[serde(flatten)]
+    run: WireRun,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl WireRequest {
+    /// The request, unless it is in a state Strata doesn't know.
+    fn into_request(self) -> Option<IndexRequest> {
+        Some(IndexRequest {
+            id: self.request,
+            state: RequestState::parse(&self.state)?,
+            run: self.run.into_run(),
+            error: self.error,
+        })
     }
 }
 
@@ -539,9 +718,48 @@ impl EstimateReply {
 }
 
 #[derive(Deserialize)]
-struct IndexReply {
+struct IndexedReply {
     #[serde(default)]
     state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IndexReply {
+    request: Option<u64>,
+    state: String,
+    #[serde(default)]
+    roots: Vec<PathBuf>,
+    #[serde(default)]
+    why: Vec<String>,
+    pending_files: Option<u64>,
+    pending_bytes: Option<u64>,
+}
+
+impl IndexReply {
+    fn into_asked(self) -> Result<Asked, ContentError> {
+        let unexpected = || ContentError::Failed(format!("unexpected reply: {}", self.state));
+        if self.state == "needs_consent" {
+            return Ok(Asked::Consent(Consent {
+                why: self
+                    .why
+                    .iter()
+                    .filter_map(|why| Caution::parse(why))
+                    .collect(),
+                roots: self.roots,
+                pending_files: self.pending_files.unwrap_or_default(),
+                pending_bytes: self.pending_bytes.unwrap_or_default(),
+            }));
+        }
+        let (Some(id), Some(state)) = (self.request, RequestState::parse(&self.state)) else {
+            return Err(unexpected());
+        };
+        Ok(Asked::Request(Requested {
+            id,
+            state,
+            roots: self.roots,
+            pending_files: self.pending_files,
+        }))
+    }
 }
 
 #[derive(Deserialize)]
