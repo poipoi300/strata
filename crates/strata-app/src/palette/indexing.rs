@@ -316,9 +316,10 @@ impl Here {
                 };
                 (Some(POLL), followed.refresh(run.done_files, now))
             }
+            // Files done before the pause count as any others.
             RequestState::Paused => {
                 self.state = Folder::Paused;
-                (Some(POLL), false)
+                (Some(POLL), followed.refresh(run.done_files, now))
             }
             // What shows may predate its end, even one another window started.
             RequestState::Done => {

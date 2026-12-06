@@ -3198,3 +3198,42 @@ fn a_joined_request_with_nothing_pending_shows_its_track() {
         },
     );
 }
+
+#[test]
+fn files_done_before_a_pause_refresh_the_results() {
+    use super::indexing::Folder as State;
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "files_done_before_a_pause_refresh_the_results",
+        |mut h| {
+            let _folder = ready(&mut h);
+            let spec = Spec::new();
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            open_k(&mut h);
+            type_q(&mut h, "quarterly");
+            settle(&mut h, None);
+            assert!(h.run_until(PATIENCE, |_| jobs(&spec) == [(1, "running")]));
+
+            // Refreshed at 2 files; 2 more are done as indexing pauses, first seen paused.
+            let before = folder_searches(&daemon);
+            spec.with(|d| d.progress(1, (2, 200), (12, 1200)));
+            assert!(h.run_until(PATIENCE, |_| folder_searches(&daemon) > before));
+            let refreshed = folder_searches(&daemon);
+            spec.with(|d| {
+                d.progress(1, (4, 400), (12, 1200));
+                d.pause();
+            });
+            assert!(h.run_until(PATIENCE, |h| folder_state(h) == Some(State::Paused)));
+
+            // Resumed, it walks anew and counts 2: the files done before the pause still refresh
+            // the results.
+            spec.with(|d| {
+                d.resume();
+                d.progress(1, (2, 200), (12, 1200));
+            });
+            assert!(h.run_until(PATIENCE, |_| folder_searches(&daemon) > refreshed));
+        },
+    );
+}
