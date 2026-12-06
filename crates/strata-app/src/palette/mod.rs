@@ -504,7 +504,10 @@ fn heard(app: &mut App, intent: PaletteIntent, tx: &mut Tx) {
         PaletteIntent::Act { id } => search::act(app, &id, tx),
         PaletteIntent::Open { id, .. } => act::open(app, &id, tx),
         PaletteIntent::Reveal { id } => act::reveal(app, &id, tx),
-        PaletteIntent::ResultMenu { id, at } => menu::open(app, &id, at),
+        PaletteIntent::ResultMenu { id, at } => {
+            search::chose(app, &id);
+            menu::open(app, &id, at);
+        }
         PaletteIntent::Closed { by } => closed(app, by),
         _ => {}
     }

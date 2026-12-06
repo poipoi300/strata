@@ -3554,27 +3554,50 @@ fn ctrl_k_lists_names_in_the_folder_first_with_their_thumbnails() {
             assert_eq!(highlighted(&h), Some(path(&away)));
             close_k(&mut h);
 
-            // 5. Through a symbolic link, the folder's results still come first; a lookup
-            // from an earlier Ctrl+K never regroups them.
+            // A right-click chooses a row as the keys do, but only in the answer it was on.
+            let right_click = |a: &mut App, tx: &mut Tx, id: String| {
+                let row = a
+                    .palette
+                    .state
+                    .items()
+                    .iter()
+                    .position(|item| item.id == id);
+                a.palette.state.set_highlighted(row);
+                let at = strata_components::contract::Point::new(4.0, 4.0);
+                let intent =
+                    strata_components::search_palette::PaletteIntent::ResultMenu { id, at };
+                super::heard(a, intent, tx);
+                a.palette.menu.close();
+            };
+            query(&mut h, "pairing-");
+            let away_id = path(&away);
+            h.runtime().update(move |a, tx| {
+                super::search::answer(a, outside(), false, tx);
+                right_click(a, tx, away_id);
+                super::search::answer(a, all(), true, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&away)));
+            let away_id = path(&away);
+            h.runtime().update(move |a, tx| {
+                super::search::answer(a, outside(), false, tx);
+                let polled = a.palette.state.set_query("pairing");
+                super::route(a, polled, tx);
+                right_click(a, tx, away_id);
+                super::search::answer(a, outside(), false, tx);
+                super::search::answer(a, all(), true, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&pictures[0])));
+            close_k(&mut h);
+
+            // 5. Through a symbolic link, results (found at their real paths) show as ranked.
             open(&mut h, &home.join("alias"));
             query(&mut h, "pairing-");
-            assert!(h.run_until(PATIENCE, |h| ids(h)[0] == ":here"));
-            let resolved = std::fs::canonicalize(&grouped).unwrap();
-            assert_eq!(super::search::resolved(h.app()), Some(resolved.as_path()));
-            let home_too = home.clone();
-            h.runtime().update(move |a, tx| {
-                super::search::looked_up(a, 0, Some(home_too), tx);
-            });
-            assert_eq!(super::search::resolved(h.app()), Some(resolved.as_path()));
-            assert_eq!(ids(&h)[0], ":here");
+            assert!(ids(&h).iter().all(|id| !id.starts_with(':')));
             close_k(&mut h);
 
             // 6. A link to a folder above is not in the folder it leads to.
             open(&mut h, &back);
-            open_k(&mut h);
-            type_q(&mut h, "back");
-            assert!(h.run_until(PATIENCE, |h| super::search::resolved(h.app()).is_some()));
-            settle(&mut h, None);
+            query(&mut h, "back");
             assert_eq!(ids(&h), [path(&back)]);
             close_k(&mut h);
 

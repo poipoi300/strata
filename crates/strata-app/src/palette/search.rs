@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-    cell::Cell,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -19,10 +18,7 @@ use strata_desktop::{
     },
     settings::Preferences,
 };
-use strata_fs::{
-    adapters::mount_watch,
-    services::{SearchItem, SearchLimits},
-};
+use strata_fs::services::{SearchItem, SearchLimits};
 use strata_kit::icons::IconName;
 
 use crate::{
@@ -120,24 +116,12 @@ pub(super) struct Snapshot {
     folder: Option<Folder>,
 }
 
-/// A folder, as the column lists it and as it resolves (through symbolic links, once
-/// [`resolve`] has read that), so results the search found under either path count as in it.
+/// The folder the active column lists, as it lists it. Results reached through a symbolic
+/// link to it are not counted as in it: the search reports real paths, and reading where a
+/// link leads can wait on a share that stopped answering.
 #[derive(Clone, Debug)]
 struct Folder {
     listed: PathBuf,
-    resolved: Option<PathBuf>,
-    /// The Ctrl+K opening the folder was captured for, which its lookup answers.
-    opening: u64,
-    /// Its lookup has been sent.
-    looked_up: bool,
-}
-
-thread_local! {
-    /// Ctrl+K openings so far, in every window.
-    static OPENINGS: Cell<u64> = const { Cell::new(0) };
-    /// A folder's lookup is on its way. One runs at a time: a lookup through a share that
-    /// stopped answering never returns, and holds a thread of GIO's shared pool.
-    static LOOKING_UP: Cell<bool> = const { Cell::new(false) };
 }
 
 impl Folder {
@@ -146,20 +130,12 @@ impl Folder {
         let depth = crate::tenxer::focused_listing_depth(app)?;
         let location = app.browser.location_at(depth)?;
         let listed = location.native_path()?.to_path_buf();
-        let opening = OPENINGS.get() + 1;
-        OPENINGS.set(opening);
-        Some(Self {
-            listed,
-            resolved: None,
-            opening,
-            looked_up: false,
-        })
+        Some(Self { listed })
     }
 
-    /// Whether `path` lies inside the folder (not the folder itself, under either path).
+    /// Whether `path` lies inside the folder (not the folder itself).
     fn holds(&self, path: &Path) -> bool {
-        let paths = || std::iter::once(self.listed.as_path()).chain(self.resolved.as_deref());
-        !paths().any(|folder| path == folder) && paths().any(|folder| path.starts_with(folder))
+        path != self.listed && path.starts_with(&self.listed)
     }
 
     fn name(&self) -> String {
@@ -174,6 +150,8 @@ pub(super) struct Here {
     last: Option<Shown>,
     /// The query that shows all of the folder's results.
     expanded: u64,
+    /// The result the user right-clicked in the shown answer, and that answer's query.
+    chosen: Option<(String, u64)>,
 }
 
 struct Shown {
@@ -186,64 +164,21 @@ struct Shown {
 /// Forgets the search's last answer.
 pub(super) fn stop(app: &mut App) {
     app.palette.here.last = None;
+    app.palette.here.chosen = None;
 }
 
-/// Reads where the folder Ctrl+K opened over resolves, off the UI thread, once a name search
-/// needs it: a symbolic link can lead onto a share that answers slowly, if at all. While
-/// another folder's lookup runs, this one waits for it to end or for the next query.
-fn resolve(app: &mut App) {
-    let Some(folder) = app.palette.search.folder.as_mut() else {
-        return;
-    };
-    if folder.looked_up || LOOKING_UP.get() {
-        return;
+/// Result `id` right-clicked: it keeps the highlight when the folder's results arrive, if it
+/// belongs to the answer shown for the field's query.
+pub(super) fn chose(app: &mut App, id: &str) {
+    let generation = app.palette.asked;
+    let here = &mut app.palette.here;
+    if here
+        .last
+        .as_ref()
+        .is_some_and(|last| last.generation == generation)
+    {
+        here.chosen = Some((id.to_owned(), generation));
     }
-    folder.looked_up = true;
-    let (listed, opening) = (folder.listed.clone(), folder.opening);
-    if mount_watch::latest().is_remote_share(&listed) {
-        return;
-    }
-    LOOKING_UP.set(true);
-    let later = app.palette.later.clone();
-    glib::MainContext::default().spawn_local(async move {
-        let asked = listed.clone();
-        let resolved = gio::spawn_blocking(move || std::fs::canonicalize(asked).ok())
-            .await
-            .ok()
-            .flatten()
-            .filter(|resolved| *resolved != listed);
-        LOOKING_UP.set(false);
-        later.then(move |app: &mut App, tx: &mut Tx| looked_up(app, opening, resolved, tx));
-        crate::host::queues::wake_pending();
-    });
-}
-
-/// Opening `opening`'s folder resolves to `resolved`: its results regroup. An older opening's
-/// answer is dropped, and the current one's lookup, if it waited, is sent.
-pub(super) fn looked_up(
-    app: &mut App,
-    opening: u64,
-    resolved: Option<PathBuf>,
-    tx: &mut Tx,
-) -> bool {
-    let Some(folder) = app.palette.search.folder.as_mut() else {
-        return false;
-    };
-    if folder.opening != opening {
-        if app.palette.here.last.is_some() {
-            resolve(app);
-        }
-        return false;
-    }
-    if resolved.is_none() {
-        return false;
-    }
-    folder.resolved = resolved;
-    let changed = show(app, tx);
-    if changed {
-        tx.wake_after(Duration::ZERO);
-    }
-    changed
 }
 
 impl Snapshot {
@@ -289,7 +224,6 @@ pub(super) fn asked(app: &mut App, query: &PaletteQuery) {
         app.palette.session.expect("");
         return;
     }
-    resolve(app);
     app.palette.session.update(input, text, limits, deliver);
 }
 
@@ -329,12 +263,6 @@ pub(super) fn act(app: &mut App, id: &str, tx: &mut Tx) {
         app.palette.here.expanded = generation;
         show(app, tx);
     }
-}
-
-/// Where the folder Ctrl+K opened over resolves, once [`resolve`] has read it.
-#[cfg(test)]
-pub(super) fn resolved(app: &App) -> Option<&Path> {
-    app.palette.search.folder.as_ref()?.resolved.as_deref()
 }
 
 /// The search answering `items` for the field's query, as one of its batches does.
@@ -416,7 +344,8 @@ fn show(app: &mut App, tx: &mut Tx) -> bool {
         item.thumb = app.palette.thumbs.thumbnail_at(index);
     }
     let _ = app.palette.thumbs.see(range);
-    // The folder's results lead once they appear, unless the user chose another row.
+    // The folder's results lead once they appear, unless the user chose another row with the
+    // keys or a right-click.
     let first = |items: &[PaletteItem]| items.first().is_some_and(|item| item.id == HERE);
     let appeared = first(&items) && !first(app.palette.state.items());
     let mut answer = Answer::new(generation, items);
@@ -426,8 +355,11 @@ fn show(app: &mut App, tx: &mut Tx) -> bool {
     if let Some(partial) = partial {
         answer = answer.partial(partial);
     }
+    let chosen = (app.palette.here.chosen.as_ref())
+        .filter(|(_, asked)| *asked == generation)
+        .is_some_and(|(id, _)| app.palette.found.contains_key(id));
     let changed = app.palette.state.deliver(answer, tx).changed;
-    if appeared && !app.palette.state.navigated() {
+    if appeared && !chosen && !app.palette.state.navigated() {
         app.palette.state.set_highlighted(Some(1));
     }
     changed

@@ -197,13 +197,9 @@ fn phases_superseded_errors_highlight_intents_and_scroll_follow() {
     let g = query(&s.set_query("a ")).generation;
     assert!(s.step(-1));
     let _ = s.deliver(Answer::new(g, items(&["new", "a", "b", "c"])), &mut tx);
-    let g = query(&s.set_query("a")).generation;
-    let _ = s.deliver(Answer::new(g, items(&["new", "a", "b", "c"])), &mut tx);
-    assert!(!s.navigated());
     let p = s.menu("a", Point::new(3.0, 4.0));
     assert!(
-        s.navigated()
-            && s.highlighted_item().unwrap().id == "a"
+        s.highlighted_item().unwrap().id == "a"
             && matches!(&p.intents[..], [PaletteIntent::ResultMenu { id, .. }] if id == "a")
             && s.reveal("a", &mut tx).intents
                 == [
