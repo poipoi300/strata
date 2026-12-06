@@ -626,6 +626,8 @@ struct Job {
     total: (u64, u64),
     done: (u64, u64),
     error: Option<String>,
+    /// Asked with the fields Strata asks with: an ask from Strata may join it.
+    joinable: bool,
 }
 
 impl Job {
@@ -728,6 +730,7 @@ impl Daemon {
             total: (0, 0),
             done: (0, 0),
             error: None,
+            joinable: true,
         });
         self.start_next();
         self.last
@@ -824,7 +827,7 @@ impl Daemon {
         let joined = self
             .jobs
             .iter()
-            .find(|job| job.unfinished() && root_set(&job.roots) == wanted);
+            .find(|job| job.joinable && job.unfinished() && root_set(&job.roots) == wanted);
         if let Some(job) = joined {
             let reply = json!({"request": job.id, "state": job.state, "roots": job.roots,
                 "joined": true});
@@ -1624,14 +1627,14 @@ fn a_waiting_folder_reads_on_without_asking_again() {
             assert!(daemon.heard("status").len() >= reads + 2);
             assert_eq!(asks(&daemon), [ask_for(folder.path(), None)]);
 
-            // 2. Another client starts indexing the folder: the row goes, and its request is
-            // followed without asking again.
+            // 2. Another client starts indexing the folder: seen, it has the folder asked once
+            // more, which joins it. The row goes, and the request is followed.
             spec.with(|d| {
                 let id = d.add(&[&root]);
                 d.progress(id, (1, 400), (2, 900));
             });
             assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_none() && following(h)));
-            assert_eq!(asks(&daemon).len(), 1);
+            assert_eq!(asks(&daemon).len(), 2);
         },
     );
 }
@@ -3025,6 +3028,46 @@ fn a_reopened_alias_searches_as_listed_until_its_ask_answers() {
             assert!(h.run_until(PATIENCE, |h| {
                 found_in(h, &second) == 1 && found_in(h, &first) == 0
             }));
+        },
+    );
+}
+
+#[test]
+fn a_request_the_daemon_wont_join_leaves_the_consent_row() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_request_the_daemon_wont_join_leaves_the_consent_row",
+        |mut h| {
+            let folder = ready(&mut h);
+            let root = resolved(&folder);
+            let spec = Spec::new();
+            spec.with(|d| d.left.insert(root.clone(), (2, super::indexing::LARGE + 1)));
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_some()));
+
+            // Another client indexes the folder, asked with other fields (one step): the daemon
+            // won't join an ask from Strata to it. Seen in status, it has the folder asked once
+            // more, and the daemon still asks for consent: the row stays.
+            let other = spec.with(|d| {
+                let id = d.add(&[&root]);
+                d.job(id).joinable = false;
+                d.progress(id, (1, 400), (2, 900));
+                id
+            });
+            assert!(
+                !h.run_until(POLLS * 3, |h| item(h, ":index").is_none()),
+                "{:?}",
+                folder_state(&h)
+            );
+            assert!(h.run_until(PATIENCE, |_| asks(&daemon).len() == 2));
+
+            // Its partial run ends: the folder still waits, and isn't asked about again.
+            spec.with(|d| d.end(other));
+            assert!(!h.run_until(POLLS * 2, |h| item(h, ":index").is_none()));
+            assert_eq!(asks(&daemon).len(), 2);
+            assert_eq!(jobs(&spec), [(other, "done")]);
         },
     );
 }

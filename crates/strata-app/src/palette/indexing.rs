@@ -73,6 +73,10 @@ pub(super) struct Here {
     /// searches keep to, and what agreeing confirms.
     roots: Option<Vec<PathBuf>>,
     state: Folder,
+    /// The next call asks the daemon to index the folder; otherwise it reads `status`.
+    ask: bool,
+    /// What made the opening ask again while the folder waited for the user: once each.
+    prompted: HashSet<Prompt>,
     /// The request followed, once the daemon named one.
     followed: Option<Followed>,
     /// How many times in a row the opening asked again for a request the daemon lost.
@@ -80,6 +84,15 @@ pub(super) struct Here {
     /// Nothing was left to index when the request was made: the folder shows indexed until
     /// the request finds files after all.
     quiet: bool,
+}
+
+/// What, seen while the folder waits for the user, has the opening ask the daemon again.
+#[derive(Hash, PartialEq, Eq)]
+enum Prompt {
+    /// An unfinished request for the folders the row shows, by its daemon's instance and id.
+    Request(String, u64),
+    /// The user's consent to those folders.
+    Agreed(BTreeSet<PathBuf>),
 }
 
 /// A request the daemon named, followed by its id.
@@ -169,12 +182,17 @@ impl Here {
     /// The daemon answered the opening's ask, which `confirmed` the folders named: when to call
     /// it next.
     fn asked(&mut self, asked: Asked, confirmed: Option<&[PathBuf]>) -> Option<Duration> {
+        if let Some(confirmed) = confirmed {
+            self.prompted.insert(Prompt::Agreed(set(confirmed)));
+        }
+        self.ask = false;
         match asked {
             Asked::Consent(consent) => {
                 self.roots = Some(consent.roots.clone());
                 let roots = set(&consent.roots);
                 // Agreed meanwhile, here or in another window: asked again, confirmed.
-                if agreed(&roots) && confirmed.is_none_or(|confirmed| set(confirmed) != roots) {
+                if agreed(&roots) && self.prompted.insert(Prompt::Agreed(roots)) {
+                    self.ask = true;
                     return Some(Duration::ZERO);
                 }
                 self.state = Folder::Waiting {
@@ -208,7 +226,7 @@ impl Here {
     /// The daemon lost the followed request, or is shutting down: asked again `after`, at most
     /// [`RETRIES`] times in a row; then the folder fails.
     fn lost(&mut self, after: Duration) -> Option<Duration> {
-        self.followed = None;
+        (self.followed, self.ask) = (None, true);
         if self.retries >= RETRIES {
             self.state = Folder::Failed(tr("Could not index"));
             return None;
@@ -217,33 +235,30 @@ impl Here {
         Some(after)
     }
 
-    /// A `status` read while the folder waits for the user, who may have agreed in another
-    /// window: a request for the folders the row shows, which another window started, is
-    /// followed; their consent, given in another window, asks again, confirmed. Otherwise the
-    /// daemon is read again: asking would walk the whole folder each time.
-    fn waited(&mut self, status: &ContentStatus, now: Instant) -> (Option<Duration>, bool) {
+    /// A `status` read while the folder waits for the user. A request for the folders the row
+    /// shows, seen for the first time, or the user's consent to them, given in another window,
+    /// has the daemon asked again, once each: only its answer says whether the opening joins
+    /// that request. Otherwise the daemon is read again: an ask would walk the whole folder.
+    fn waited(&mut self, status: &ContentStatus) -> Option<Duration> {
         let Folder::Waiting { roots, .. } = &self.state else {
-            // Agreed while the read was on its way: the daemon is asked.
-            return (Some(Duration::ZERO), false);
+            // Agreed while the read was on its way.
+            return Some(Duration::ZERO);
         };
         let roots = set(roots);
-        let mut requests = status.requests.iter();
-        let started =
-            requests.find(|request| request.state.unfinished() && set(&request.run.roots) == roots);
-        if let Some(request) = started {
-            self.followed = Some(Followed {
-                id: request.id,
-                roots: request.run.roots.clone(),
-                instance: None,
-                refreshed: (None, 0),
-            });
-            return self.read(status, now);
-        }
+        let requests = status.requests.iter();
+        let started = requests
+            .filter(|request| request.state.unfinished() && set(&request.run.roots) == roots);
+        let mut prompts: Vec<_> = started
+            .map(|request| Prompt::Request(status.instance.clone(), request.id))
+            .collect();
         if agreed(&roots) {
-            self.state = Folder::Indexing(None);
-            return (Some(Duration::ZERO), false);
+            prompts.push(Prompt::Agreed(roots));
         }
-        (Some(WAITING), false)
+        let prompted = prompts
+            .into_iter()
+            .map(|prompt| self.prompted.insert(prompt));
+        self.ask = prompted.fold(false, |any, new| any | new);
+        Some(if self.ask { Duration::ZERO } else { WAITING })
     }
 
     /// How often the daemon is read as the folder stands.
@@ -269,7 +284,7 @@ impl Here {
     /// whether to search the results again.
     fn read(&mut self, status: &ContentStatus, now: Instant) -> (Option<Duration>, bool) {
         let Some(followed) = self.followed.as_mut() else {
-            return self.waited(status, now);
+            return (self.waited(status), false);
         };
         let instance = followed
             .instance
@@ -352,6 +367,8 @@ pub(super) fn open(app: &mut App) {
         token: ticket(),
         listed,
         roots: None,
+        ask: true,
+        prompted: HashSet::new(),
         state: state.unwrap_or(Folder::Checking),
         followed: None,
         retries: 0,
@@ -397,9 +414,7 @@ pub(super) fn poll(app: &mut App, tx: &mut Tx) {
         return;
     }
     let token = here.token;
-    let waiting = matches!(here.state, Folder::Waiting { .. });
-    let ask =
-        (here.followed.is_none() && !waiting).then(|| (here.listed.clone(), here.confirmed()));
+    let ask = here.ask.then(|| (here.listed.clone(), here.confirmed()));
     indexing.due = None;
     indexing.calling = Some(token);
     let index = app.palette.contents.index.clone();
@@ -469,7 +484,7 @@ pub(super) fn agree(app: &mut App, tx: &mut Tx) -> bool {
     };
     let roots = set(roots);
     AGREED.with_borrow_mut(|agreed| agreed.insert(roots));
-    here.state = Folder::Indexing(None);
+    (here.state, here.ask) = (Folder::Indexing(None), true);
     indexing.due = Some(Instant::now());
     tx.wake_after(Duration::ZERO);
     super::contents::shown_again(app, tx)
