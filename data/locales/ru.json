@@ -1672,5 +1672,6 @@
   "Folders": "Папки",
   "Could not index": "Не удалось проиндексировать",
   "and %{count} more": "и ещё %{count}",
-  "Remove from index": "Удалить из индекса"
+  "Remove from index": "Удалить из индекса",
+  "Not removed: media-index was indexing this folder": "Не удалено: media-index индексировал эту папку"
 }

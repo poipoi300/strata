@@ -1672,5 +1672,6 @@
   "Folders": "Ordner",
   "Could not index": "Nicht indizierbar",
   "and %{count} more": "und %{count} weitere",
-  "Remove from index": "Aus dem Index entfernen"
+  "Remove from index": "Aus dem Index entfernen",
+  "Not removed: media-index was indexing this folder": "Nicht entfernt: media-index hat diesen Ordner gerade indiziert"
 }

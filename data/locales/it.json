@@ -1672,5 +1672,6 @@
   "Folders": "Cartelle",
   "Could not index": "Impossibile indicizzare",
   "and %{count} more": "e altri %{count}",
-  "Remove from index": "Rimuovi dall’indice"
+  "Remove from index": "Rimuovi dall’indice",
+  "Not removed: media-index was indexing this folder": "Non rimossa: media-index stava indicizzando questa cartella"
 }

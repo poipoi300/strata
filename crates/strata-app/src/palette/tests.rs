@@ -2129,3 +2129,78 @@ fn an_exact_search_cut_off_while_the_daemon_was_away_settles_on_a_refresh() {
         },
     );
 }
+
+#[test]
+fn an_open_folder_menu_follows_its_requests_and_a_refused_removal_says_so() {
+    use serde_json::json;
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "an_open_folder_menu_follows_its_requests_and_a_refused_removal_says_so",
+        |mut h| {
+            let folder = ready(&mut h);
+            let root = resolved(&folder);
+            let sockets = tempfile::tempdir().unwrap();
+            let socket = sockets.path().join("index.sock");
+            // A request covers the folder while `covered`; the daemon refuses to remove it while
+            // `refusing`.
+            let covered = Arc::new(AtomicBool::new(false));
+            let refusing = Arc::new(AtomicBool::new(false));
+            let (running, refuse, shared) = (covered.clone(), refusing.clone(), root.clone());
+            let daemon = FakeIndex::serve(&socket, move |request| match request["cmd"].as_str() {
+                Some("estimate") => estimated(request, 0, 0),
+                Some("search") => json!({"mode": "fts", "hits": []}),
+                Some("remove_root") if refuse.load(Ordering::SeqCst) => json!({"ok": false,
+                    "error": {"code": "busy", "message": "a request covers the folder"}}),
+                Some("remove_root") => json!({"root_path": shared}),
+                _ => {
+                    let runs = match running.load(Ordering::SeqCst) {
+                        true => json!([{"roots": [shared], "scanning": true}]),
+                        false => json!([]),
+                    };
+                    json!({"indexing": {"state": "idle", "indexed_files": 1, "roots": [shared],
+                        "runs": runs}})
+                }
+            });
+            with_contents(&mut h, socket);
+            let remove = |h: &Offscreen| {
+                let model = h.app().palette.menu.model();
+                model.map(|model| model.sections[0].items[0].enabled)
+            };
+            let folder_row = format!(":folder:{root}");
+            let open_menu = |h: &mut Offscreen| {
+                let at = ids(h).iter().position(|id| *id == folder_row).unwrap();
+                rclick(h, &format!("palette-option-{at}"));
+            };
+            open_k(&mut h);
+            press(&mut h, Key::Text("i".into()), ctrl());
+            assert!(h.run_until(PATIENCE, |h| item(h, &folder_row).is_some()));
+
+            // 1. A request comes to cover the folder while its menu is open: the menu no longer
+            // offers to remove it.
+            open_menu(&mut h);
+            assert_eq!(remove(&h), Some(true));
+            covered.store(true, Ordering::SeqCst);
+            assert!(h.run_until(PATIENCE, |h| remove(h) == Some(false)));
+            press(&mut h, Key::Escape, Mods::default());
+            covered.store(false, Ordering::SeqCst);
+            assert!(h.run_until(PATIENCE, |h| item(h, ":run:0").is_none()));
+
+            // 2. The daemon refuses a removal the details saw no request for yet: they say so.
+            refusing.store(true, Ordering::SeqCst);
+            open_menu(&mut h);
+            assert_eq!(remove(&h), Some(true));
+            let (x, y) = middle(&h, "palette-menu-item-remove-from-index");
+            h.runtime().pointer_move(x, y);
+            h.runtime().pointer_down(x, y);
+            h.runtime().pointer_up(x, y);
+            let note = tr("Not removed: media-index was indexing this folder");
+            assert!(h.run_until(PATIENCE, |h| {
+                item(h, ":refused").is_some_and(|refused| refused.label == note)
+            }));
+            assert_eq!(daemon.heard("remove_root").len(), 1);
+        },
+    );
+}

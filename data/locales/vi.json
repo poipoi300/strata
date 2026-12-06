@@ -1672,5 +1672,6 @@
   "Folders": "Thư mục",
   "Could not index": "Không thể lập chỉ mục",
   "and %{count} more": "và %{count} mục khác",
-  "Remove from index": "Xóa khỏi chỉ mục"
+  "Remove from index": "Xóa khỏi chỉ mục",
+  "Not removed: media-index was indexing this folder": "Chưa xóa: media-index đang lập chỉ mục thư mục này"
 }

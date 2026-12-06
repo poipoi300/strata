@@ -1672,5 +1672,6 @@
   "Folders": "Mappák",
   "Could not index": "Nem sikerült indexelni",
   "and %{count} more": "és még %{count}",
-  "Remove from index": "Eltávolítás az indexből"
+  "Remove from index": "Eltávolítás az indexből",
+  "Not removed: media-index was indexing this folder": "Nincs eltávolítva: a media-index éppen indexelte ezt a mappát"
 }

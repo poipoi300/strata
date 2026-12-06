@@ -1672,5 +1672,6 @@
   "Folders": "フォルダー",
   "Could not index": "インデックスできませんでした",
   "and %{count} more": "ほか %{count} 件",
-  "Remove from index": "インデックスから削除"
+  "Remove from index": "インデックスから削除",
+  "Not removed: media-index was indexing this folder": "削除されませんでした: media-index がこのフォルダーをインデックス中でした"
 }

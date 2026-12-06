@@ -1672,5 +1672,6 @@
   "Folders": "폴더",
   "Could not index": "색인할 수 없음",
   "and %{count} more": "외 %{count}개",
-  "Remove from index": "색인에서 제거"
+  "Remove from index": "색인에서 제거",
+  "Not removed: media-index was indexing this folder": "제거되지 않음: media-index가 이 폴더를 색인하는 중이었습니다"
 }

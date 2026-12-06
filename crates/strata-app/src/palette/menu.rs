@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use std::{path::Path, rc::Rc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use rune::{El, Tx};
 use strata_components::{
@@ -44,11 +47,7 @@ impl Part for PaletteMenu {
 pub(super) fn open(app: &mut App, id: &str, at: Point) {
     let target = MenuTarget::Other(Rc::new(id.to_owned()));
     if let Some(folder) = super::stats::folder(app, id) {
-        // The daemon refuses while a request covers the folder.
-        let row = Item::new(REMOVE, tr("Remove from index"))
-            .icon(IconName::Trash)
-            .enabled(!super::stats::busy_folder(app, &folder));
-        let model = MenuModel::new().section(Section::new([row]));
+        let model = folder_menu(app, &folder);
         app.palette.menu.open(target, at, model);
         return;
     }
@@ -61,6 +60,37 @@ pub(super) fn open(app: &mut App, id: &str, at: Point) {
         .enabled(has_folder);
     let model = MenuModel::new().section(Section::new([row]));
     app.palette.menu.open(target, at, model);
+}
+
+/// The menu of an indexed folder's row: removing it from the index, which the daemon refuses
+/// while a request covers the folder.
+fn folder_menu(app: &App, folder: &Path) -> MenuModel {
+    let row = Item::new(REMOVE, tr("Remove from index"))
+        .icon(IconName::Trash)
+        .enabled(!super::stats::busy_folder(app, folder));
+    MenuModel::new().section(Section::new([row]))
+}
+
+/// The index details were read again: an indexed folder's open menu follows them. Whether it
+/// changed.
+pub(super) fn follow(app: &mut App) -> bool {
+    let Some(folder) = open_folder(app) else {
+        return false;
+    };
+    let model = folder_menu(app, &folder);
+    if app.palette.menu.model() == Some(&model) {
+        return false;
+    }
+    app.palette.menu.update_model(model);
+    true
+}
+
+/// The indexed folder whose row's menu is open.
+fn open_folder(app: &App) -> Option<PathBuf> {
+    let Some(MenuTarget::Other(target)) = app.palette.menu.target() else {
+        return None;
+    };
+    super::stats::folder(app, target.downcast_ref::<String>()?)
 }
 
 fn build(app: &App, frame: &mut Frame<'_, App>) -> Option<El> {

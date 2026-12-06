@@ -1672,5 +1672,6 @@
   "Folders": "資料夾",
   "Could not index": "無法建立索引",
   "and %{count} more": "以及另外 %{count} 個",
-  "Remove from index": "從索引中移除"
+  "Remove from index": "從索引中移除",
+  "Not removed: media-index was indexing this folder": "未移除：media-index 正在為此資料夾建立索引"
 }

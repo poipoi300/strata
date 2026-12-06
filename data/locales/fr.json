@@ -1672,5 +1672,6 @@
   "Folders": "Dossiers",
   "Could not index": "Indexation impossible",
   "and %{count} more": "et %{count} de plus",
-  "Remove from index": "Retirer de l’index"
+  "Remove from index": "Retirer de l’index",
+  "Not removed: media-index was indexing this folder": "Non retiré : media-index indexait ce dossier"
 }

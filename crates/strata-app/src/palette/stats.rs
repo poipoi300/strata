@@ -14,7 +14,7 @@ use rune::Tx;
 use strata_components::search_palette::{Answer, Hint, PaletteItem, PaletteMode, RowKind};
 use strata_core::i18n::{count_u64, integer, tr};
 use strata_desktop::keys::{Binding, Key, Keys, bindings::FOCUS_NEXT};
-use strata_fs::services::content_search::{ContentError, ContentStatus};
+use strata_fs::services::content_search::{ContentError, ContentIndex, ContentStatus, Removed};
 use strata_kit::icons::IconName;
 
 use crate::{App, location::labels::with_keys};
@@ -35,6 +35,8 @@ const FOLDERS: &str = ":folders";
 const FAILED: &str = ":failed";
 /// Each indexed folder's row is this and its path.
 const FOLDER: &str = ":folder:";
+/// The note, under an indexed folder's row, that the daemon refused to remove it.
+const REFUSED: &str = ":refused";
 
 pub(super) struct Stats {
     /// The query Contents mode held, for going back to it.
@@ -50,6 +52,8 @@ pub(super) struct Stats {
     /// The indexed folders a running or paused request covers or lies in, as last read: the
     /// daemon won't remove them until it ends.
     busy: HashSet<PathBuf>,
+    /// The folder the daemon last refused to remove, for a request the details hadn't read yet.
+    refused: Option<PathBuf>,
 }
 
 /// The details' mode, in the catalogs' words.
@@ -103,6 +107,7 @@ pub(super) fn toggle(app: &mut App, tx: &mut Tx) {
         reading: None,
         folders: HashMap::new(),
         busy: HashSet::new(),
+        refused: None,
     });
     app.palette.state.edit.replace_text("");
     let polled = app.palette.state.switch_mode(mode());
@@ -185,11 +190,12 @@ fn read(
     stats.due = Some(Instant::now() + READ_EVERY);
     let changed = match status {
         Ok(status) => {
-            let (items, folders) = items(&status);
+            let (items, folders) = items(&status, stats.refused.as_deref());
             stats.folders = folders;
             stats.busy = busy(&status);
             let answer = Answer::new(generation, items).done();
-            app.palette.state.deliver(answer, tx).changed
+            let shown = app.palette.state.deliver(answer, tx).changed;
+            super::menu::follow(app) | shown
         }
         Err(ContentError::Offline(_)) => {
             let message = tr("media-index is not running.\nStart it to search inside files.");
@@ -235,9 +241,12 @@ pub(super) fn act(app: &mut App, id: &str, _: &mut Tx) {
         RESUME => false,
         _ => return,
     };
-    ask(app, move |index| match pause {
-        true => index.pause(),
-        false => index.resume(),
+    ask(app, move |index| {
+        let _ = match pause {
+            true => index.pause(),
+            false => index.resume(),
+        };
+        None
     });
 }
 
@@ -246,22 +255,29 @@ pub(super) fn remove(app: &mut App, id: &str) {
     let Some(folder) = folder(app, id) else {
         return;
     };
-    ask(app, move |index| index.remove_folder(&folder).map(drop));
+    if let Some(stats) = app.palette.contents.stats.as_mut() {
+        stats.refused = None;
+    }
+    ask(app, move |index| {
+        let refused = index.remove_folder(&folder) == Ok(Removed::Busy);
+        refused.then_some(folder)
+    });
 }
 
-/// Asks the daemon `asked` off the UI thread, then reads the details again.
-fn ask(
-    app: &mut App,
-    asked: impl FnOnce(&strata_fs::services::content_search::ContentIndex) -> Result<(), ContentError>
-    + Send
-    + 'static,
-) {
+/// Asks the daemon `asked` off the UI thread, then reads the details again; `asked` gives the
+/// folder the daemon refused to remove, if it did.
+fn ask(app: &mut App, asked: impl FnOnce(&ContentIndex) -> Option<PathBuf> + Send + 'static) {
     let index = app.palette.contents.index.clone();
     let later = app.palette.later.clone();
     glib::MainContext::default().spawn_local(async move {
-        let _ = gio::spawn_blocking(move || asked(&index)).await;
-        later.then(|app: &mut App, tx: &mut Tx| {
+        let refused = gio::spawn_blocking(move || asked(&index))
+            .await
+            .unwrap_or_default();
+        later.then(move |app: &mut App, tx: &mut Tx| {
             if let Some(stats) = app.palette.contents.stats.as_mut() {
+                if refused.is_some() {
+                    stats.refused = refused;
+                }
                 stats.due = Some(Instant::now());
                 tx.wake_after(Duration::ZERO);
             }
@@ -303,8 +319,12 @@ fn name_of(path: &Path) -> String {
     )
 }
 
-/// The details' rows, and the folder behind each folder row.
-fn items(status: &ContentStatus) -> (Vec<PaletteItem>, HashMap<String, PathBuf>) {
+/// The details' rows, and the folder behind each folder row. `refused`: the folder the daemon
+/// refused to remove.
+fn items(
+    status: &ContentStatus,
+    refused: Option<&Path>,
+) -> (Vec<PaletteItem>, HashMap<String, PathBuf>) {
     let paused = status.state == "paused";
     let state = match status.state.as_str() {
         "running" => tr("Indexing"),
@@ -380,6 +400,15 @@ fn items(status: &ContentStatus) -> (Vec<PaletteItem>, HashMap<String, PathBuf>)
                 .access(path),
         );
         folders.insert(id, root.clone());
+        if refused == Some(root.as_path()) {
+            let note = tr("Not removed: media-index was indexing this folder");
+            items.push(
+                PaletteItem::new(REFUSED, note, "")
+                    .kind(RowKind::Note)
+                    .icon(IconName::Warning)
+                    .icon_key(IconName::Warning.id()),
+            );
+        }
     }
     if !status.failed.is_empty() {
         let files = count_u64("files", status.failed.len() as u64);

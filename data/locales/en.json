@@ -1672,5 +1672,6 @@
   "Folders": "Folders",
   "Could not index": "Could not index",
   "and %{count} more": "and %{count} more",
-  "Remove from index": "Remove from index"
+  "Remove from index": "Remove from index",
+  "Not removed: media-index was indexing this folder": "Not removed: media-index was indexing this folder"
 }

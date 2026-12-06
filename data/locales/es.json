@@ -1672,5 +1672,6 @@
   "Folders": "Carpetas",
   "Could not index": "No se pudo indexar",
   "and %{count} more": "y %{count} más",
-  "Remove from index": "Quitar del índice"
+  "Remove from index": "Quitar del índice",
+  "Not removed: media-index was indexing this folder": "No se quitó: media-index estaba indexando esta carpeta"
 }

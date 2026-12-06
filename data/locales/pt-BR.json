@@ -1672,5 +1672,6 @@
   "Folders": "Pastas",
   "Could not index": "Não foi possível indexar",
   "and %{count} more": "e mais %{count}",
-  "Remove from index": "Remover do índice"
+  "Remove from index": "Remover do índice",
+  "Not removed: media-index was indexing this folder": "Não removida: o media-index estava indexando esta pasta"
 }
