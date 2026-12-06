@@ -5,7 +5,7 @@
 //! while shown. Typing, Tab, or the button or key again goes back to the search.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -43,10 +43,13 @@ pub(super) struct Stats {
     generation: u64,
     /// When to read the details next.
     due: Option<Instant>,
-    /// A read is on its way.
-    reading: bool,
+    /// The read on its way, by its [`super::indexing::ticket`].
+    reading: Option<u64>,
     /// The indexed folders shown, by their row's id.
     folders: HashMap<String, PathBuf>,
+    /// The indexed folders a running or paused request covers or lies in, as last read: the
+    /// daemon won't remove them until it ends.
+    busy: HashSet<PathBuf>,
 }
 
 /// The details' mode, in the catalogs' words.
@@ -97,8 +100,9 @@ pub(super) fn toggle(app: &mut App, tx: &mut Tx) {
         text,
         generation: 0,
         due: None,
-        reading: false,
+        reading: None,
         folders: HashMap::new(),
+        busy: HashSet::new(),
     });
     app.palette.state.edit.replace_text("");
     let polled = app.palette.state.switch_mode(mode());
@@ -135,7 +139,7 @@ pub(super) fn poll(app: &mut App, tx: &mut Tx) {
     let Some(stats) = app.palette.contents.stats.as_mut() else {
         return;
     };
-    let Some(due) = stats.due.filter(|_| !stats.reading) else {
+    let Some(due) = stats.due.filter(|_| stats.reading.is_none()) else {
         return;
     };
     let now = Instant::now();
@@ -143,7 +147,8 @@ pub(super) fn poll(app: &mut App, tx: &mut Tx) {
         tx.wake_after(due - now);
         return;
     }
-    stats.reading = true;
+    let ticket = super::indexing::ticket();
+    stats.reading = Some(ticket);
     stats.due = None;
     let generation = stats.generation;
     let index = app.palette.contents.index.clone();
@@ -152,22 +157,29 @@ pub(super) fn poll(app: &mut App, tx: &mut Tx) {
         let result = gio::spawn_blocking(move || index.status())
             .await
             .unwrap_or_else(|_| Err(ContentError::Failed(tr("The search stopped unexpectedly"))));
-        later.then(move |app: &mut App, tx: &mut Tx| read(app, generation, result, tx));
+        later.then(move |app: &mut App, tx: &mut Tx| read(app, (ticket, generation), result, tx));
         crate::host::queues::wake_pending();
     });
 }
 
 fn read(
     app: &mut App,
-    generation: u64,
+    (ticket, generation): (u64, u64),
     status: Result<ContentStatus, ContentError>,
     tx: &mut Tx,
 ) -> bool {
     let Some(stats) = app.palette.contents.stats.as_mut() else {
         return false;
     };
-    stats.reading = false;
+    if stats.reading != Some(ticket) {
+        return false;
+    }
+    stats.reading = None;
     if stats.generation != generation {
+        // Read for an earlier query: the current one may be due.
+        if stats.due.is_some() {
+            tx.wake_after(Duration::ZERO);
+        }
         return false;
     }
     stats.due = Some(Instant::now() + READ_EVERY);
@@ -175,6 +187,7 @@ fn read(
         Ok(status) => {
             let (items, folders) = items(&status);
             stats.folders = folders;
+            stats.busy = busy(&status);
             let answer = Answer::new(generation, items).done();
             app.palette.state.deliver(answer, tx).changed
         }
@@ -195,6 +208,24 @@ fn read(
 pub(super) fn folder(app: &App, id: &str) -> Option<PathBuf> {
     let stats = app.palette.contents.stats.as_ref()?;
     stats.folders.get(id).cloned()
+}
+
+/// Whether a running or paused request covers the indexed `folder`, or lies in it.
+pub(super) fn busy_folder(app: &App, folder: &Path) -> bool {
+    let stats = app.palette.contents.stats.as_ref();
+    stats.is_some_and(|stats| stats.busy.contains(folder))
+}
+
+/// The indexed folders `status` has a running or paused request for, in them or around them.
+fn busy(status: &ContentStatus) -> HashSet<PathBuf> {
+    let runs = status.runs.iter().flat_map(|run| &run.roots);
+    let requested: Vec<&PathBuf> = runs.chain(status.queued.iter().flatten()).collect();
+    let overlaps = |root: &&PathBuf| {
+        requested
+            .iter()
+            .any(|asked| root.starts_with(asked) || asked.starts_with(root))
+    };
+    status.roots.iter().filter(overlaps).cloned().collect()
 }
 
 /// Pause or resume chosen.
@@ -305,13 +336,18 @@ fn items(status: &ContentStatus) -> (Vec<PaletteItem>, HashMap<String, PathBuf>)
     for (n, run) in status.runs.iter().enumerate() {
         let folders: Vec<_> = run.roots.iter().map(|root| name_of(root)).collect();
         let label = rust_i18n::t!("In %{folder}", folder = folders.join(", "));
-        let progress = super::indexing::fraction(run);
-        items.push(
-            PaletteItem::heading(format!(":run:{n}"), label, super::indexing::progress(run)).kind(
-                RowKind::Heading {
-                    progress: Some(progress),
-                },
+        // A run still walking its folders has no totals yet.
+        let (detail, progress) = match run.scanning {
+            true => (tr("Indexing…"), 0.0),
+            false => (
+                super::indexing::progress(run),
+                super::indexing::fraction(run),
             ),
+        };
+        items.push(
+            PaletteItem::heading(format!(":run:{n}"), label, detail).kind(RowKind::Heading {
+                progress: Some(progress),
+            }),
         );
     }
     let files = count_u64("files", status.indexed_files);

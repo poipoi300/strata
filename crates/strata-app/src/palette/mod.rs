@@ -483,11 +483,13 @@ fn heard(app: &mut App, intent: PaletteIntent, tx: &mut Tx) {
     }
 }
 
-/// The palette closed: its search stops, and its menu goes with it.
+/// The palette closed: its search stops, and its menu goes with it. Ctrl+K sets its scope
+/// again as it opens; any other mode searches no contents.
 fn closed(app: &mut App, by: By) {
     app.palette.session.cancel();
     app.palette.found.clear();
     contents::stop(app);
+    app.palette.contents_open = false;
     app.palette.menu.close();
     thumbs::clear(app);
     if matches!(by, By::Open | By::Reveal) {

@@ -57,8 +57,10 @@ pub(super) struct Contents {
     pub(super) hits: HashMap<String, ContentHit>,
     /// The hybrid search waiting for typing to pause.
     pause: Rc<RefCell<Option<glib::SourceId>>>,
-    /// The query whose exact answer shows.
-    exact: u64,
+    /// Searches of the field's query on their way.
+    searching: usize,
+    /// The field's query is to be searched again once those land ([`search_again`]).
+    again: bool,
     /// The query whose hybrid search ended, and its failure if it failed: its exact answer, if
     /// late, then no longer replaces the hybrid one, or shows as the final partial results.
     hybrid: (u64, Option<String>),
@@ -158,8 +160,10 @@ pub(super) fn asked(app: &mut App, generation: u64, text: &str, tx: &mut Tx) {
     app.palette.asked = generation;
     stop_pause(app);
     let text = text.trim().to_owned();
-    app.palette.contents.text.clone_from(&text);
-    app.palette.contents.shown = None;
+    let contents = &mut app.palette.contents;
+    contents.text.clone_from(&text);
+    contents.shown = None;
+    (contents.searching, contents.again) = (0, false);
     if text.is_empty() {
         let folder = app
             .palette
@@ -207,6 +211,7 @@ pub(super) fn stop_results(app: &mut App) {
     let contents = &mut app.palette.contents;
     contents.hits.clear();
     contents.shown = None;
+    (contents.searching, contents.again) = (0, false);
 }
 
 /// An action row chosen.
@@ -227,21 +232,28 @@ pub(super) fn act(app: &mut App, id: &str, tx: &mut Tx) {
     }
 }
 
-/// Searches the field's query again, as its folder indexes: in the mode its last answer came
-/// from, once the hybrid search ended.
+/// Searches the field's query again, as its folder indexes: hybrid once its hybrid search
+/// answered, exact before (the hybrid search to come replaces it) or once it failed. One search
+/// at a time: wanted while one is on its way, it runs once that lands, so the last answer is
+/// the latest.
 pub(super) fn search_again(app: &mut App) {
-    let palette = &app.palette;
-    let contents = &palette.contents;
+    let palette = &mut app.palette;
     let generation = palette.asked;
-    let current = palette.state.is_open() && palette.contents_open && contents.stats.is_none();
-    if !current || contents.text.is_empty() || contents.hybrid.0 != generation {
+    let current = palette.state.is_open() && palette.contents_open;
+    let contents = &mut palette.contents;
+    if !current || contents.stats.is_some() || contents.text.is_empty() {
         return;
     }
-    let mode = match contents.hybrid.1 {
-        None => ContentMode::Hybrid,
-        Some(_) => ContentMode::Exact,
+    if contents.searching > 0 {
+        contents.again = true;
+        return;
+    }
+    let mode = match contents.hybrid {
+        (asked, None) if asked == generation => ContentMode::Hybrid,
+        _ => ContentMode::Exact,
     };
-    run(app, generation, contents.text.clone(), mode);
+    let text = contents.text.clone();
+    run(app, generation, text, mode);
 }
 
 fn stop_pause(app: &mut App) {
@@ -253,6 +265,7 @@ fn stop_pause(app: &mut App) {
 /// Asks the daemon for `text`, in the folder and anywhere, on a worker thread; the answer lands
 /// in [`delivered`].
 fn run(app: &mut App, generation: u64, text: String, mode: ContentMode) {
+    app.palette.contents.searching += 1;
     let index = app.palette.contents.index.clone();
     let folder = app
         .palette
@@ -288,15 +301,31 @@ fn delivered(
     found: Result<Found, ContentError>,
     tx: &mut Tx,
 ) -> bool {
-    let palette = &app.palette;
+    let palette = &mut app.palette;
     let current = palette.state.is_open()
         && palette.contents_open
         && palette.contents.stats.is_none()
         && palette.asked == generation;
-    let superseded = mode == ContentMode::Exact && palette.contents.hybrid == (generation, None);
-    if !current || superseded {
+    if !current {
         return false;
     }
+    let contents = &mut palette.contents;
+    contents.searching = contents.searching.saturating_sub(1);
+    let superseded = mode == ContentMode::Exact && contents.hybrid == (generation, None);
+    let changed = !superseded && answered(app, (generation, mode), found, tx);
+    let contents = &mut app.palette.contents;
+    if contents.searching == 0 && std::mem::take(&mut contents.again) {
+        search_again(app);
+    }
+    changed
+}
+
+fn answered(
+    app: &mut App,
+    (generation, mode): (u64, ContentMode),
+    found: Result<Found, ContentError>,
+    tx: &mut Tx,
+) -> bool {
     match found {
         Ok(found) => show(app, (generation, mode), found, tx),
         Err(ContentError::Offline(_)) => {
@@ -319,13 +348,10 @@ fn delivered(
 fn show(app: &mut App, (generation, mode): (u64, ContentMode), found: Found, tx: &mut Tx) -> bool {
     let contents = &mut app.palette.contents;
     let (done, partial) = match mode {
-        ContentMode::Exact => {
-            contents.exact = generation;
-            match &contents.hybrid {
-                (asked, Some(failure)) if *asked == generation => (true, Some(failure.clone())),
-                _ => (false, None),
-            }
-        }
+        ContentMode::Exact => match &contents.hybrid {
+            (asked, Some(failure)) if *asked == generation => (true, Some(failure.clone())),
+            _ => (false, None),
+        },
         ContentMode::Hybrid => {
             contents.hybrid = (generation, None);
             (true, None)
@@ -450,7 +476,7 @@ fn rows(app: &App, shown: &Shown) -> (Vec<PaletteItem>, HashMap<String, ContentH
     }
     let searched = matches!(
         contents.indexing.state(),
-        Some(Folder::Indexed | Folder::Indexing(_))
+        Some(Folder::Indexed | Folder::Indexing(_) | Folder::Paused)
     );
     if found.here.is_empty() && searched {
         let none = tr("No matching passages in this folder");

@@ -43,8 +43,11 @@ impl Part for PaletteMenu {
 /// A right-click on the result `id`, now highlighted, at `at`.
 pub(super) fn open(app: &mut App, id: &str, at: Point) {
     let target = MenuTarget::Other(Rc::new(id.to_owned()));
-    if super::stats::folder(app, id).is_some() {
-        let row = Item::new(REMOVE, tr("Remove from index")).icon(IconName::Trash);
+    if let Some(folder) = super::stats::folder(app, id) {
+        // The daemon refuses while a request covers the folder.
+        let row = Item::new(REMOVE, tr("Remove from index"))
+            .icon(IconName::Trash)
+            .enabled(!super::stats::busy_folder(app, &folder));
         let model = MenuModel::new().section(Section::new([row]));
         app.palette.menu.open(target, at, model);
         return;
