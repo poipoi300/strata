@@ -30,7 +30,7 @@ use crate::App;
 pub(super) const LARGE: u64 = 30_000_000_000;
 /// How often the followed request is read.
 const POLL: Duration = Duration::from_millis(500);
-/// How often the daemon is asked again while the folder waits for the user.
+/// How often the daemon is read while the folder waits for the user.
 const WAITING: Duration = Duration::from_secs(2);
 /// How often the folder's results are searched again while it indexes.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -220,6 +220,43 @@ impl Here {
         Some(after)
     }
 
+    /// A `status` read while the folder waits for the user, who may have agreed in another
+    /// window: a request for the folders the row shows, which another window started, is
+    /// followed; their consent, given in another window, asks again, confirmed. Otherwise the
+    /// daemon is read again: asking would walk the whole folder each time.
+    fn waited(&mut self, status: &ContentStatus, now: Instant) -> (Option<Duration>, bool) {
+        let Folder::Waiting { roots, .. } = &self.state else {
+            // Agreed while the read was on its way: the daemon is asked.
+            return (Some(Duration::ZERO), false);
+        };
+        let roots = set(roots);
+        let mut requests = status.requests.iter();
+        let started =
+            requests.find(|request| request.state.unfinished() && set(&request.run.roots) == roots);
+        if let Some(request) = started {
+            self.followed = Some(Followed {
+                id: request.id,
+                roots: request.run.roots.clone(),
+                instance: None,
+                refreshed: (None, 0),
+            });
+            return self.read(status, now);
+        }
+        if consents(|consents| consents.agreed.contains(&roots)) {
+            self.state = Folder::Indexing(None);
+            return (Some(Duration::ZERO), false);
+        }
+        (Some(WAITING), false)
+    }
+
+    /// How often the daemon is read as the folder stands.
+    fn every(&self) -> Duration {
+        match self.state {
+            Folder::Waiting { .. } => WAITING,
+            _ => POLL,
+        }
+    }
+
     /// The opening's ask failed: asked again while the opening recovers a lost request, at most
     /// [`RETRIES`] times in a row; otherwise the folder fails.
     fn not_asked(&mut self, error: &ContentError) -> Option<Duration> {
@@ -234,9 +271,8 @@ impl Here {
     /// A `status` read: the followed request as it stands. When to call the daemon next, and
     /// whether to search the results again.
     fn read(&mut self, status: &ContentStatus, now: Instant) -> (Option<Duration>, bool) {
-        // Nothing followed: the daemon is asked.
         let Some(followed) = self.followed.as_mut() else {
-            return (Some(Duration::ZERO), false);
+            return self.waited(status, now);
         };
         let instance = followed
             .instance
@@ -349,8 +385,8 @@ fn failure(error: &ContentError) -> String {
     }
 }
 
-/// One frame while Contents mode shows: asks the daemon to index the folder, or reads the
-/// request it named, when due.
+/// One frame while Contents mode shows: asks the daemon to index the folder, or reads `status`
+/// for the request it named or while the folder waits for the user, when due.
 pub(super) fn poll(app: &mut App, tx: &mut Tx) {
     let indexing = &mut app.palette.contents.indexing;
     let (Some(here), Some(due)) = (&indexing.here, indexing.due) else {
@@ -366,7 +402,8 @@ pub(super) fn poll(app: &mut App, tx: &mut Tx) {
     }
     let token = here.token;
     // The folders the user agreed to, if the daemon last named those.
-    let ask = here.followed.is_none().then(|| {
+    let waiting = matches!(here.state, Folder::Waiting { .. });
+    let ask = (here.followed.is_none() && !waiting).then(|| {
         let confirmed = consents(|consents| {
             let named = consents.named.get(&here.listed)?;
             consents.agreed.contains(&set(named)).then(|| named.clone())
@@ -416,7 +453,7 @@ fn landed(app: &mut App, token: u64, answer: Answer, tx: &mut Tx) -> bool {
         Answer::Asked(Err(error), _) => (here.not_asked(&error), false),
         Answer::Read(Ok(status)) => here.read(&status, now),
         // The request goes on as far as anyone knows.
-        Answer::Read(Err(_)) => (Some(POLL), false),
+        Answer::Read(Err(_)) => (Some(here.every()), false),
     };
     // Results searched under the listed path move to the resolved one.
     let search = refresh || here.folder() != searched;

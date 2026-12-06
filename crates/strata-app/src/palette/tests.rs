@@ -1557,14 +1557,9 @@ fn a_large_folder_waits_until_the_user_agrees_once_a_session() {
                 tr("A large folder: indexing may take a long time")
             );
 
-            // 2. Meanwhile it asks again, without confirming, and nothing starts.
-            assert!(h.run_until(PATIENCE, |_| asks(&daemon).len() >= 3));
+            // 2. Meanwhile nothing starts.
             assert!(jobs(&spec).is_empty());
-            assert!(
-                asks(&daemon)
-                    .iter()
-                    .all(|ask| *ask == ask_for(folder.path(), None))
-            );
+            assert_eq!(asks(&daemon), [ask_for(folder.path(), None)]);
 
             // 3. Enter on it asks again, confirming the folder as the daemon named it: the
             // request starts, and the palette stays.
@@ -1591,6 +1586,42 @@ fn a_large_folder_waits_until_the_user_agrees_once_a_session() {
             assert!(h.run_until(PATIENCE, |_| jobs(&spec).len() == 2));
             assert_eq!(asks(&daemon)[before], ask_for(folder.path(), Some(&root)));
             assert!(item(&h, ":index").is_none());
+        },
+    );
+}
+
+#[test]
+fn a_waiting_folder_reads_on_without_asking_again() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_waiting_folder_reads_on_without_asking_again",
+        |mut h| {
+            let folder = ready(&mut h);
+            let root = resolved(&folder);
+            let spec = Spec::new();
+            spec.with(|d| d.left.insert(root.clone(), (2, super::indexing::LARGE + 1)));
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_some()));
+
+            // 1. While the row shows and nothing changes, the daemon is read on, never asked
+            // again: each ask would walk the whole folder.
+            let reads = daemon.heard("status").len();
+            assert!(!h.run_until(std::time::Duration::from_secs(5), |_| {
+                asks(&daemon).len() > 1
+            }));
+            assert!(daemon.heard("status").len() >= reads + 2);
+            assert_eq!(asks(&daemon), [ask_for(folder.path(), None)]);
+
+            // 2. Another client starts indexing the folder: the row goes, and its request is
+            // followed without asking again.
+            spec.with(|d| {
+                let id = d.add(&[&root]);
+                d.progress(id, (1, 400), (2, 900));
+            });
+            assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_none() && following(h)));
+            assert_eq!(asks(&daemon).len(), 1);
         },
     );
 }
@@ -2031,7 +2062,7 @@ fn agreeing_in_one_window_moves_the_other_on() {
             let root = resolved(&folder);
             let spec = Spec::new();
             spec.with(|d| d.left.insert(root.clone(), (2, super::indexing::LARGE + 1)));
-            let (_daemon, sockets) = serving(&mut h, &spec, nothing);
+            let (daemon, sockets) = serving(&mut h, &spec, nothing);
             let mut other = beside(&h, folder.path());
             with_contents(&mut other, socket_in(&sockets));
 
@@ -2041,9 +2072,19 @@ fn agreeing_in_one_window_moves_the_other_on() {
             open_k(&mut other);
             assert!(other.run_until(PATIENCE, |other| item(other, ":index").is_some()));
 
-            // 2. Agreed in one, the folder indexes, and the other window, asking again, joins
-            // its request.
+            // 2. Agreed in one, which asks again, confirming the folder: the other window, reading
+            // on, sees the consent and asks again once, confirming it too.
+            spec.with(|d| d.hold_asks = true);
+            let before = asks(&daemon).len();
             press(&mut h, Key::Enter, Mods::default());
+            assert!(both_until((&mut h, &mut other), PATIENCE, |_, _| {
+                asks(&daemon).len() == before + 2
+            }));
+            let confirmed = ask_for(folder.path(), Some(&root));
+            assert!(asks(&daemon)[before..].iter().all(|ask| *ask == confirmed));
+
+            // 3. The folder indexes, once, and both windows follow its request.
+            spec.with(|d| d.hold_asks = false);
             assert!(both_until((&mut h, &mut other), PATIENCE, |h, other| {
                 item(h, ":index").is_none()
                     && item(other, ":index").is_none()
@@ -2626,19 +2667,15 @@ fn a_waiting_folder_shows_what_the_daemon_says_now() {
             open_k(&mut h);
             assert!(h.run_until(PATIENCE, |h| says(h, large)));
 
-            // 1. While it waits, more comes to index: the row says so.
-            let more = large + 5_000_000_000;
-            spec.with(|d| d.left.insert(root.clone(), (3, more)));
-            assert!(h.run_until(PATIENCE, |h| says(h, more)));
-
-            // 2. Opened again over it, the daemon is asked again.
+            // 1. More comes to index. Opened again over the folder, the daemon is asked again,
+            // and the row says what it says now.
             close_k(&mut h);
             let most = large + 9_000_000_000;
             spec.with(|d| d.left.insert(root.clone(), (4, most)));
             open_k(&mut h);
             assert!(h.run_until(PATIENCE, |h| says(h, most)));
 
-            // 3. Agreeing goes through the daemon, confirming the folder it named.
+            // 2. Agreeing goes through the daemon, confirming the folder it named.
             press(&mut h, Key::Enter, Mods::default());
             assert!(h.run_until(PATIENCE, |_| jobs(&spec) == [(1, "running")]));
             let asked = asks(&daemon);
