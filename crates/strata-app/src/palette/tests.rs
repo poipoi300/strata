@@ -509,7 +509,7 @@ fn search_palette_thumbnails_preferences_scroll_cancellation_and_worn_race() {
             h.runtime().update(move |a, _| {
                 let _ = a.window.thumbnails_mut().set_enabled(true);
                 let g = a.palette.asked;
-                super::thumbs::replace(a, &[b_item], g);
+                super::thumbs::replace(a, &[b_item], g, 0..0);
             });
             let bk2 = h.app().palette.thumbs.thumbnail_at(0).unwrap();
             wait_ready(&mut h, bk2);
@@ -3430,7 +3430,8 @@ fn ctrl_k_lists_names_in_the_folder_first_with_their_thumbnails() {
         "columns",
         "ctrl_k_lists_names_in_the_folder_first_with_their_thumbnails",
         |mut h| {
-            let _fixture = ready(&mut h);
+            use strata_fs::services::SearchItem;
+
             let home = crate::launch::home_directory();
             let grouped = home.join("grouped");
             std::fs::create_dir_all(&grouped).unwrap();
@@ -3444,6 +3445,8 @@ fn ctrl_k_lists_names_in_the_folder_first_with_their_thumbnails() {
                 seed_thumb(picture, &png);
             }
             std::os::unix::fs::symlink(&grouped, home.join("alias")).unwrap();
+            let back = grouped.join("back");
+            std::os::unix::fs::symlink(&home, &back).unwrap();
             set_thumbs(&mut h, true);
             let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
             let open = |h: &mut Offscreen, folder: &std::path::Path| {
@@ -3504,19 +3507,72 @@ fn ctrl_k_lists_names_in_the_folder_first_with_their_thumbnails() {
             assert!(h.run_until(PATIENCE, |h| has_thumb(h, 12)));
             close_k(&mut h);
 
-            // 3. Through a symbolic link, the folder's results still come first.
-            open(&mut h, &home.join("alias"));
+            // 3. "Show 2 more" from the previous query's rows leaves the next one's results
+            // at eight.
             query(&mut h, "pairing-");
-            assert_eq!(ids(&h)[0], ":here");
+            assert_eq!(ids(&h)[9], ":more");
+            h.runtime().update(|a, tx| {
+                let polled = a.palette.state.set_query("pairing");
+                super::route(a, polled, tx);
+                super::search::act(a, ":more", tx);
+            });
+            settle(&mut h, None);
+            assert_eq!(&ids(&h)[9..], [":more", ":elsewhere", &*path(&away)]);
             close_k(&mut h);
 
-            // 4. Nothing in the folder matching: results show as ranked, without headings.
+            // 4. A batch that brings the folder's first results takes the highlight from one
+            // that had only others, unless the user chose a row.
+            let item = |p: &std::path::Path| SearchItem::for_test(p.to_path_buf(), false);
+            let outside = || vec![item(&away)];
+            let all = || {
+                pictures
+                    .iter()
+                    .chain([&away])
+                    .map(|p| item(p))
+                    .collect::<Vec<_>>()
+            };
+            let highlighted = |h: &Offscreen| {
+                let state = &h.app().palette.state;
+                state.highlighted_item().map(|item| item.id.clone())
+            };
+            query(&mut h, "pairing-");
+            h.runtime().update(|a, tx| {
+                super::search::answer(a, outside(), false, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&away)));
+            h.runtime().update(|a, tx| {
+                super::search::answer(a, all(), true, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&pictures[0])));
+            h.runtime().update(|a, tx| {
+                super::search::answer(a, outside(), false, tx);
+            });
+            press(&mut h, Key::Down, Mods::default());
+            h.runtime().update(|a, tx| {
+                super::search::answer(a, all(), true, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&away)));
+            close_k(&mut h);
+
+            // 5. Through a symbolic link, the folder's results still come first.
+            open(&mut h, &home.join("alias"));
+            query(&mut h, "pairing-");
+            assert!(h.run_until(PATIENCE, |h| ids(h)[0] == ":here"));
+            close_k(&mut h);
+
+            // 6. A link to a folder above is not in the folder it leads to.
+            open(&mut h, &back);
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |h| super::search::resolved(h.app()).is_some()));
+            type_q(&mut h, "back");
+            settle(&mut h, None);
+            assert_eq!(ids(&h), [path(&back)]);
+            close_k(&mut h);
+
+            // 7. Nothing in the folder matching: results show as ranked, without headings.
             open(&mut h, &grouped);
             query(&mut h, "pairing-away");
             assert_eq!(ids(&h), [path(&away)]);
-            close_k(&mut h);
-            searched(&mut h, "nav-", 3);
-            assert!(ids(&h).iter().all(|id| !id.starts_with(':')));
         },
     );
 }

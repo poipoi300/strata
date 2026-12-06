@@ -120,8 +120,8 @@ pub(super) struct Snapshot {
     folder: Option<Folder>,
 }
 
-/// A folder, as the column lists it and as it resolves (through symbolic links), so results
-/// the search found under either path count as in it.
+/// A folder, as the column lists it and as it resolves (through symbolic links, once
+/// [`resolve`] has read that), so results the search found under either path count as in it.
 #[derive(Clone, Debug)]
 struct Folder {
     listed: PathBuf,
@@ -134,19 +134,16 @@ impl Folder {
         let depth = crate::tenxer::focused_listing_depth(app)?;
         let location = app.browser.location_at(depth)?;
         let listed = location.native_path()?.to_path_buf();
-        // A share can answer slowly, if at all: it keeps the path it is listed at.
-        let resolved = match mount_watch::latest().is_remote_share(&listed) {
-            true => None,
-            false => std::fs::canonicalize(&listed).ok(),
-        };
-        let resolved = resolved.filter(|resolved| *resolved != listed);
-        Some(Self { listed, resolved })
+        Some(Self {
+            listed,
+            resolved: None,
+        })
     }
 
-    /// Whether `path` lies inside the folder (not the folder itself).
+    /// Whether `path` lies inside the folder (not the folder itself, under either path).
     fn holds(&self, path: &Path) -> bool {
-        let inside = |folder: &Path| path != folder && path.starts_with(folder);
-        inside(&self.listed) || self.resolved.as_deref().is_some_and(inside)
+        let paths = || std::iter::once(self.listed.as_path()).chain(self.resolved.as_deref());
+        !paths().any(|folder| path == folder) && paths().any(|folder| path.starts_with(folder))
     }
 
     fn name(&self) -> String {
@@ -173,6 +170,42 @@ struct Shown {
 /// Forgets the search's last answer.
 pub(super) fn stop(app: &mut App) {
     app.palette.here.last = None;
+}
+
+/// Reads where the folder Ctrl+K opened over resolves, off the UI thread: a symbolic link can
+/// lead onto a share that answers slowly, if at all. Its results regroup when that arrives.
+pub(super) fn resolve(app: &mut App) {
+    let Some(folder) = app.palette.search.folder.as_ref() else {
+        return;
+    };
+    let listed = folder.listed.clone();
+    if mount_watch::latest().is_remote_share(&listed) {
+        return;
+    }
+    let later = app.palette.later.clone();
+    glib::MainContext::default().spawn_local(async move {
+        let asked = listed.clone();
+        let resolved = gio::spawn_blocking(move || std::fs::canonicalize(asked).ok())
+            .await
+            .ok()
+            .flatten()
+            .filter(|resolved| *resolved != listed);
+        later.then(move |app: &mut App, tx: &mut Tx| {
+            let Some(folder) = app.palette.search.folder.as_mut() else {
+                return false;
+            };
+            if folder.listed != listed || resolved.is_none() {
+                return false;
+            }
+            folder.resolved = resolved;
+            let changed = show(app, tx);
+            if changed {
+                tx.wake_after(Duration::ZERO);
+            }
+            changed
+        });
+        crate::host::queues::wake_pending();
+    });
 }
 
 impl Snapshot {
@@ -247,12 +280,36 @@ fn delivered(app: &mut App, batch: Batch, tx: &mut Tx) -> bool {
     changed
 }
 
-/// "Show N more" chosen: the folder's other results show.
+/// "Show N more" chosen: the folder's other results show, unless the row is from an answer
+/// the field's query has replaced.
 pub(super) fn act(app: &mut App, id: &str, tx: &mut Tx) {
-    if id == MORE {
-        app.palette.here.expanded = app.palette.asked;
+    let generation = app.palette.asked;
+    let current =
+        (app.palette.here.last.as_ref()).is_some_and(|last| last.generation == generation);
+    if id == MORE && current {
+        app.palette.here.expanded = generation;
         show(app, tx);
     }
+}
+
+/// Where the folder Ctrl+K opened over resolves, once [`resolve`] has read it.
+#[cfg(test)]
+pub(super) fn resolved(app: &App) -> Option<&Path> {
+    app.palette.search.folder.as_ref()?.resolved.as_deref()
+}
+
+/// The search answering `items` for the field's query, as one of its batches does.
+#[cfg(test)]
+pub(super) fn answer(app: &mut App, items: Vec<SearchItem>, done: bool, tx: &mut Tx) -> bool {
+    let generation = app.palette.asked;
+    let partial = None;
+    app.palette.here.last = Some(Shown {
+        generation,
+        items,
+        done,
+        partial,
+    });
+    show(app, tx)
 }
 
 /// The search's last answer: results in the folder first, under its heading, then the rest
@@ -301,7 +358,6 @@ fn show(app: &mut App, tx: &mut Tx) -> bool {
     let (done, partial) = (last.done, last.partial.clone());
     let found: Vec<SearchItem> = results.into_iter().cloned().collect();
     app.palette.found = found.iter().map(|item| (id(item), item.clone())).collect();
-    super::thumbs::replace(app, &found, generation);
     let preferences = shell::preferences(app);
     let mut around = around.into_iter().peekable();
     let mut items = Vec::with_capacity(found.len() + around.len());
@@ -309,14 +365,21 @@ fn show(app: &mut App, tx: &mut Tx) -> bool {
         while let Some((_, row)) = around.next_if(|(at, _)| *at == index) {
             items.push(row);
         }
-        let thumb = app.palette.thumbs.thumbnail_at(index);
-        items.push(item_with_thumb(result, thumb, preferences));
+        items.push(item_with_thumb(result, None, preferences));
     }
     items.extend(around.map(|(_, row)| row));
     // The rows in view keep their place, but the results among them may have moved.
     let rows = app.palette.visible_rows.clone();
     let range = super::results_before(&items, rows.start)..super::results_before(&items, rows.end);
+    super::thumbs::replace(app, &found, generation, range.clone());
+    let results = items.iter_mut().filter(|item| item.kind == RowKind::Result);
+    for (index, item) in results.enumerate() {
+        item.thumb = app.palette.thumbs.thumbnail_at(index);
+    }
     let _ = app.palette.thumbs.see(range);
+    // The folder's results lead once they appear, unless the user chose another row.
+    let first = |items: &[PaletteItem]| items.first().is_some_and(|item| item.id == HERE);
+    let appeared = first(&items) && !first(app.palette.state.items());
     let mut answer = Answer::new(generation, items);
     if done {
         answer = answer.done();
@@ -324,7 +387,11 @@ fn show(app: &mut App, tx: &mut Tx) -> bool {
     if let Some(partial) = partial {
         answer = answer.partial(partial);
     }
-    app.palette.state.deliver(answer, tx).changed
+    let changed = app.palette.state.deliver(answer, tx).changed;
+    if appeared && !app.palette.state.navigated() {
+        app.palette.state.set_highlighted(Some(1));
+    }
+    changed
 }
 
 pub(super) fn id(item: &SearchItem) -> String {

@@ -108,6 +108,11 @@ impl PaletteState {
         self.is_open() && self.model.update_items(f)
     }
 
+    /// Whether the user moved the highlight since the query was asked.
+    pub fn navigated(&self) -> bool {
+        self.model.navigated()
+    }
+
     /// The highlighted result.
     pub fn highlighted(&self) -> Option<usize> {
         self.model.highlighted()

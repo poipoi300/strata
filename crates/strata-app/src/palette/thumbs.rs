@@ -130,7 +130,8 @@ fn parts(app: &mut App) -> (&mut Viewer, &mut ThumbnailStore) {
     (&mut app.palette.thumbs.viewer, app.window.thumbnails_mut())
 }
 
-pub(super) fn replace(app: &mut App, found: &[SearchItem], generation: u64) {
+/// Shows `found`'s thumbnails, `visible` (by result) among them in view.
+pub(super) fn replace(app: &mut App, found: &[SearchItem], generation: u64, visible: Range<usize>) {
     let worn = shell::worn(app).clone();
     let mut rows = Vec::with_capacity(found.len());
     let mut entries = HashMap::with_capacity(found.len());
@@ -146,6 +147,9 @@ pub(super) fn replace(app: &mut App, found: &[SearchItem], generation: u64) {
     thumbs.rows.apply(Edit::Replace(rows));
     thumbs.entries = entries;
     thumbs.synced = None;
+    if !visible.is_empty() {
+        thumbs.last_visible = visible;
+    }
 
     if found.is_empty() {
         deactivate(app);
