@@ -2061,3 +2061,71 @@ fn a_read_sent_before_the_folder_changed_is_dropped() {
         },
     );
 }
+
+#[test]
+fn an_exact_search_cut_off_while_the_daemon_was_away_settles_on_a_refresh() {
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    use strata_components::search_palette::Phase;
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "an_exact_search_cut_off_while_the_daemon_was_away_settles_on_a_refresh",
+        |mut h| {
+            let folder = ready(&mut h);
+            let root = resolved(&folder);
+            let sockets = tempfile::tempdir().unwrap();
+            let socket = sockets.path().join("index.sock");
+            // A run indexes the folder, a file more each read; a search finds a passage there.
+            let reads = Arc::new(AtomicU64::new(0));
+            let answer = Arc::new(move |request: &Request| match request["cmd"].as_str() {
+                Some("status") => {
+                    let done = reads.fetch_add(1, Ordering::SeqCst) % 90 + 1;
+                    json!({"indexing": {"state": "running", "indexed_files": 0,
+                        "runs": [{"roots": [root], "total_files": 100, "total_bytes": 10_000,
+                            "done_files": done, "done_bytes": done * 100}]}})
+                }
+                Some("estimate") => estimated(request, 100, 10_000),
+                Some("search") => {
+                    json!({"mode": "fts", "hits": [{"path": format!("{root}/note.md"),
+                    "kind": "text", "score": 0.5, "snippet": "the <mark>quarterly</mark> figures"}]})
+                }
+                _ => json!({}),
+            });
+            let serve = |socket: &std::path::Path| {
+                let answer = answer.clone();
+                FakeIndex::serve(socket, move |request| answer(request))
+            };
+            let daemon = serve(&socket);
+            with_contents(&mut h, socket.clone());
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, following));
+
+            // The daemon goes away: the query's exact search finds it gone, before its hybrid
+            // search runs.
+            drop(daemon);
+            std::fs::remove_file(&socket).unwrap();
+            type_q(&mut h, "quarterly");
+            let offline = tr("media-index is not running.\nStart it to search inside files.");
+            assert!(h.run_until(PATIENCE, |h| {
+                h.app().palette.state.phase() == Some(Phase::Error(offline.clone()))
+            }));
+
+            // Back, the run's progress searches the query again, and that answer is its last.
+            let _daemon = serve(&socket);
+            assert!(
+                h.run_until(PATIENCE, |h| {
+                    let state = &h.app().palette.state;
+                    !state.busy() && !results(state).is_empty()
+                }),
+                "busy {}, {} results",
+                h.app().palette.state.busy(),
+                results(&h.app().palette.state).len()
+            );
+        },
+    );
+}

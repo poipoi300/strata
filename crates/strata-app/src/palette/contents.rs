@@ -256,10 +256,10 @@ pub(super) fn search_again(app: &mut App) {
     run(app, generation, text, mode);
 }
 
-fn stop_pause(app: &mut App) {
-    if let Some(waiting) = app.palette.contents.pause.borrow_mut().take() {
-        waiting.remove();
-    }
+/// Cancels the hybrid search waiting for typing to pause; whether one waited.
+fn stop_pause(app: &mut App) -> bool {
+    let waiting = app.palette.contents.pause.borrow_mut().take();
+    waiting.map(glib::SourceId::remove).is_some()
 }
 
 /// Asks the daemon for `text`, in the folder and anywhere, on a worker thread; the answer lands
@@ -329,8 +329,12 @@ fn answered(
     match found {
         Ok(found) => show(app, (generation, mode), found, tx),
         Err(ContentError::Offline(_)) => {
-            stop_pause(app);
             let message = tr("media-index is not running.\nStart it to search inside files.");
+            if stop_pause(app) {
+                // The query's hybrid search won't run: an exact answer, once the daemon is
+                // back and the folder's indexing searches again, is its last.
+                app.palette.contents.hybrid = (generation, Some(message.clone()));
+            }
             match mode {
                 ContentMode::Exact => app.palette.state.fail(generation, message),
                 ContentMode::Hybrid => failed(app, generation, message, tx),
