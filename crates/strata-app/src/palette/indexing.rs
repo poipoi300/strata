@@ -222,12 +222,12 @@ impl Here {
                 });
                 Some(Duration::ZERO)
             }
-            Asked::ShuttingDown => self.lost(POLL),
+            Asked::ShuttingDown | Asked::Interrupted => self.lost(POLL),
         }
     }
 
-    /// The daemon lost the followed request, or is shutting down: asked again `after`, at most
-    /// [`RETRIES`] times in a row; then the folder fails.
+    /// The daemon lost the followed request, is shutting down, or broke off an ask: asked again
+    /// `after`, at most [`RETRIES`] times in a row; then the folder fails.
     fn lost(&mut self, after: Duration) -> Option<Duration> {
         (self.followed, self.ask) = (None, true);
         if self.retries >= RETRIES {

@@ -14,7 +14,8 @@ use super::{
     IndexRun, Removed, RequestState, Requested, Snippet, parse_snippet,
 };
 
-/// A daemon on `socket` that answers `replies` in turn, returning each request it read.
+/// A daemon on `socket` that answers `replies` in turn, returning each request it read. A null
+/// reply closes the connection without one.
 fn daemon(socket: &std::path::Path, replies: Vec<Value>) -> thread::JoinHandle<Vec<Value>> {
     let listener = UnixListener::bind(socket).expect("bind the fake daemon");
     thread::spawn(move || {
@@ -26,7 +27,9 @@ fn daemon(socket: &std::path::Path, replies: Vec<Value>) -> thread::JoinHandle<V
                 .read_line(&mut line)
                 .expect("read the request");
             heard.push(serde_json::from_str(&line).expect("a JSON request"));
-            writeln!(stream, "{reply}").expect("reply");
+            if !reply.is_null() {
+                writeln!(stream, "{reply}").expect("reply");
+            }
         }
         heard
     })
@@ -288,7 +291,7 @@ fn folders_index_by_request_with_progress_and_searches_keep_to_a_folder() {
 }
 
 #[test]
-fn an_older_daemon_lists_no_requests_and_odd_answers_fail_unless_shutting_down() {
+fn an_older_daemon_lists_no_requests_and_odd_answers_fail_unless_cut_short() {
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("media-index.sock");
     let served = daemon(
@@ -302,6 +305,8 @@ fn an_older_daemon_lists_no_requests_and_odd_answers_fail_unless_shutting_down()
             json!({"protocol_version": 1, "ok": true, "state": "idle", "indexed": 2}),
             json!({"protocol_version": 1, "ok": false,
                 "error": {"code": "shutting_down", "message": "media-index is stopping"}}),
+            // The daemon stops while it estimates.
+            Value::Null,
             json!({"protocol_version": 1, "ok": false,
                 "error": {"code": "invalid_request", "message": "a symlink loop"}}),
         ],
@@ -329,8 +334,10 @@ fn an_older_daemon_lists_no_requests_and_odd_answers_fail_unless_shutting_down()
         index.request_index(vault, 0, None),
         Err(ContentError::Failed(detail)) if detail.contains("unexpected reply")
     ));
-    // Shutting down is no failure: the client asks again later. Any other refusal fails.
+    // Shutting down, or stopping before answering, is no failure: the client asks again later.
+    // Any other refusal fails.
     assert_eq!(index.request_index(vault, 0, None), Ok(Asked::ShuttingDown));
+    assert_eq!(index.request_index(vault, 0, None), Ok(Asked::Interrupted));
     assert!(matches!(
         index.request_index(vault, 0, None),
         Err(ContentError::Failed(detail)) if detail.contains("symlink loop")

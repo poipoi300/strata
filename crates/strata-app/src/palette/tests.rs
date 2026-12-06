@@ -3115,3 +3115,39 @@ fn a_resumed_request_counting_from_less_still_refreshes() {
         },
     );
 }
+
+#[test]
+fn a_first_ask_cut_off_is_asked_again_and_the_folder_indexes() {
+    use super::indexing::Folder as State;
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_first_ask_cut_off_is_asked_again_and_the_folder_indexes",
+        |mut h| {
+            let _folder = ready(&mut h);
+            // The daemon stops while it estimates the first ask, closing its connection, and is
+            // back at once.
+            let spec = Spec::new();
+            spec.with(|d| d.dropped = 1);
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            let fell = std::cell::Cell::new(false);
+            open_k(&mut h);
+            assert!(
+                h.run_until(PATIENCE, |h| {
+                    fell.set(fell.get() || failed(h));
+                    jobs(&spec) == [(1, "running")]
+                }),
+                "{:?}",
+                folder_state(&h)
+            );
+            spec.with(|d| d.end(1));
+            assert!(h.run_until(PATIENCE, |h| {
+                fell.set(fell.get() || failed(h));
+                folder_state(h) == Some(State::Indexed)
+            }));
+            assert_eq!(asks(&daemon).len(), 2);
+            assert!(!fell.get());
+        },
+    );
+}

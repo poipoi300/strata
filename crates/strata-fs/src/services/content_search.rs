@@ -210,6 +210,9 @@ pub enum Asked {
     Request(Requested),
     /// The daemon is shutting down: nothing started, and it is asked again once it is back.
     ShuttingDown,
+    /// The connection broke, or nothing came back in time, before the daemon answered: whether
+    /// a request started is unknown, so it is asked again.
+    Interrupted,
 }
 
 /// What the daemon would index, and why it asks the user first.
@@ -312,7 +315,8 @@ impl ContentIndex {
     }
 
     /// Asks the daemon to index `folder` in the background, answering at once with the request,
-    /// new or joined, that [`ContentStatus::requests`] follows, or that it is shutting down. With more than `above_bytes` to
+    /// new or joined, that [`ContentStatus::requests`] follows, or that it is shutting down or the
+    /// exchange broke off. With more than `above_bytes` to
     /// index, a home folder, the root or a network share, the daemon first asks for consent,
     /// unless `confirmed` names the folders it resolves `folder` to; it walks the folder to tell,
     /// so it can take a while. The daemon keeps `folder` as one of its own folders.
@@ -331,7 +335,11 @@ impl ContentIndex {
             confirm: Confirm { above_bytes },
             confirmed_roots,
         };
-        let reply = self.exchange(&request, REQUEST_TIMEOUT)?;
+        let reply = match self.exchange(&request, REQUEST_TIMEOUT) {
+            Ok(reply) => reply,
+            Err(ContentError::Failed(_)) => return Ok(Asked::Interrupted),
+            Err(offline) => return Err(offline),
+        };
         if refused(&reply, "shutting_down") {
             return Ok(Asked::ShuttingDown);
         }
