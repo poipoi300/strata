@@ -9,7 +9,10 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{ContentError, ContentIndex, ContentMode, ContentPlace, Snippet, parse_snippet};
+use super::{
+    ContentError, ContentEstimate, ContentIndex, ContentMode, ContentPlace, IndexRun, Snippet,
+    parse_snippet,
+};
 
 /// A daemon on `socket` that answers `replies` in turn, returning each request it read.
 fn daemon(socket: &std::path::Path, replies: Vec<Value>) -> thread::JoinHandle<Vec<Value>> {
@@ -35,10 +38,13 @@ fn a_missing_daemon_is_offline() {
     let index = ContentIndex::at(dir.path().join("absent.sock"));
     assert!(matches!(index.status(), Err(ContentError::Offline(_))));
     assert!(matches!(
-        index.search("fox", ContentMode::Exact, 20),
+        index.search("fox", ContentMode::Exact, 20, None),
         Err(ContentError::Offline(_))
     ));
-    assert_eq!(index.search("  ", ContentMode::Hybrid, 20), Ok(Vec::new()));
+    assert_eq!(
+        index.search("  ", ContentMode::Hybrid, 20, None),
+        Ok(Vec::new())
+    );
 }
 
 #[test]
@@ -56,7 +62,7 @@ fn a_daemon_that_never_answers_fails_and_is_not_offline() {
     let index = ContentIndex::at(&socket);
     for _ in 0..2 {
         assert!(matches!(
-            index.search("fox", ContentMode::Exact, 20),
+            index.search("fox", ContentMode::Exact, 20, None),
             Err(ContentError::Failed(_))
         ));
     }
@@ -93,7 +99,7 @@ fn status_and_searches_speak_protocol_v1() {
     );
 
     let hits = index
-        .search(" quarterly ", ContentMode::Exact, 500)
+        .search(" quarterly ", ContentMode::Exact, 500, None)
         .expect("hits");
     let places: Vec<_> = hits.iter().map(|hit| hit.place).collect();
     assert_eq!(
@@ -110,7 +116,7 @@ fn status_and_searches_speak_protocol_v1() {
     assert_eq!(hits[2].kind, "image");
 
     assert_eq!(
-        index.search("fox", ContentMode::Hybrid, 0),
+        index.search("fox", ContentMode::Hybrid, 0, None),
         Err(ContentError::Failed("invalid_request: bad mode".to_owned()))
     );
 
@@ -123,6 +129,97 @@ fn status_and_searches_speak_protocol_v1() {
     assert_eq!(
         heard[2],
         json!({"cmd": "search", "query": "fox", "mode": "hybrid", "limit": 1})
+    );
+}
+
+#[test]
+fn folders_index_with_progress_and_searches_keep_to_a_folder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("media-index.sock");
+    let ok = |body: Value| {
+        let mut reply = json!({"protocol_version": 1, "ok": true});
+        let fields = body.as_object().expect("a reply body").clone();
+        reply.as_object_mut().expect("a reply").extend(fields);
+        reply
+    };
+    let served = daemon(
+        &socket,
+        vec![
+            ok(
+                json!({"counts": {"pdf": 2}, "total_files": 2, "total_bytes": 900,
+                "pending_files": 1, "pending_bytes": 400, "estimated_seconds": 0.5}),
+            ),
+            // A daemon too old to say what is pending.
+            ok(json!({"counts": {"pdf": 2}, "total_files": 2, "total_bytes": 900})),
+            ok(json!({"state": "idle", "indexed": 1, "remaining": 0})),
+            ok(json!({
+                "indexing": {"state": "running", "indexed_files": 7, "roots": ["/srv/vault"],
+                    "counts_by_kind": {"pdf": 5, "audio": 2},
+                    "failed_paths": {"/srv/vault/broken.pdf": "not a PDF"},
+                    "runs": [{"roots": ["/srv/vault"], "state": "running", "total_files": 4,
+                        "total_bytes": 4000, "done_files": 1, "done_bytes": 250}]},
+                "gpu": {"gpu_resident": true},
+                "backend": {"model_id": "Qwen3-VL-Embedding-2B"}})),
+            ok(json!({"mode": "fts", "hits": []})),
+            ok(json!({"state": "paused"})),
+            ok(json!({"root_path": "/srv/vault"})),
+        ],
+    );
+    let index = ContentIndex::at(&socket);
+    let vault = std::path::Path::new("/srv/vault");
+
+    let pending = ContentEstimate {
+        total_files: 2,
+        total_bytes: 900,
+        pending_files: 1,
+        pending_bytes: 400,
+    };
+    assert_eq!(index.estimate(vault), Ok(pending));
+    let all = ContentEstimate {
+        pending_files: 2,
+        pending_bytes: 900,
+        ..pending
+    };
+    assert_eq!(index.estimate(vault), Ok(all));
+    assert_eq!(index.index(vault), Ok(()));
+    let status = index.status().expect("status");
+    assert_eq!(
+        status.runs,
+        [IndexRun {
+            roots: vec![vault.into()],
+            total_files: 4,
+            total_bytes: 4000,
+            done_files: 1,
+            done_bytes: 250,
+        }]
+    );
+    assert_eq!(
+        (status.counts_by_kind.get("pdf"), status.failed.len()),
+        (Some(&5), 1)
+    );
+    assert_eq!(
+        (status.model.as_deref(), status.gpu_resident),
+        (Some("Qwen3-VL-Embedding-2B"), Some(true))
+    );
+    assert_eq!(
+        index.search("fox", ContentMode::Exact, 20, Some(vault)),
+        Ok(Vec::new())
+    );
+    assert_eq!(index.pause(), Ok(()));
+    assert_eq!(index.remove_folder(vault), Ok(()));
+
+    let heard = served.join().expect("the daemon");
+    let folder = json!(["/srv/vault"]);
+    assert_eq!(heard[0], json!({"cmd": "estimate", "roots": folder}));
+    assert_eq!(heard[2], json!({"cmd": "index_folders", "roots": folder}));
+    assert_eq!(
+        heard[4],
+        json!({"cmd": "search", "query": "fox", "mode": "fts", "limit": 20, "roots": folder})
+    );
+    assert_eq!(heard[5], json!({"cmd": "pause"}));
+    assert_eq!(
+        heard[6],
+        json!({"cmd": "remove_root", "root": "/srv/vault"})
     );
 }
 

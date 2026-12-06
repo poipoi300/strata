@@ -137,7 +137,7 @@ fn run(app: &mut App, generation: u64, text: String, mode: ContentMode) {
     let index = app.palette.contents.index.clone();
     let later = app.palette.later.clone();
     glib::MainContext::default().spawn_local(async move {
-        let result = gio::spawn_blocking(move || index.search(&text, mode, LIMIT))
+        let result = gio::spawn_blocking(move || index.search(&text, mode, LIMIT, None))
             .await
             .unwrap_or_else(|_| Err(ContentError::Failed(tr("The search stopped unexpectedly"))));
         later
