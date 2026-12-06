@@ -233,7 +233,10 @@ pub struct Requested {
     pub state: RequestState,
     /// The request's folders, as the daemon resolved them.
     pub roots: Vec<PathBuf>,
-    /// What was left to index when a new request was made; none for one already there.
+    /// Another request for the same folders, unfinished, which this one joined.
+    pub joined: bool,
+    /// What was left to index when the folder was estimated for this ask, if it was; a request
+    /// joined after that may have found more.
     pub pending_files: Option<u64>,
 }
 
@@ -661,6 +664,8 @@ struct IndexReply {
     #[serde(default)]
     roots: Vec<PathBuf>,
     #[serde(default)]
+    joined: bool,
+    #[serde(default)]
     why: Vec<String>,
     pending_files: Option<u64>,
     pending_bytes: Option<u64>,
@@ -688,6 +693,7 @@ impl IndexReply {
             id,
             state,
             roots: self.roots,
+            joined: self.joined,
             pending_files: self.pending_files,
         }))
     }

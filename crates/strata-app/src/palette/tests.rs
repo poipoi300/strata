@@ -678,6 +678,9 @@ struct Daemon {
     shutting_down: u32,
     /// The request that finishes one more file at each status read.
     ticking: Option<u64>,
+    /// An identical request starts while the next ask with `confirm` is estimated, finding this
+    /// left to index: the ask joins it.
+    racing: Option<(u64, u64)>,
 }
 
 /// A folder as media-index resolves it.
@@ -839,6 +842,16 @@ impl Daemon {
             let Some(above) = confirm["above_bytes"].as_u64() else {
                 return (refused("invalid_request", "above_bytes"), None);
             };
+            if let Some(found) = self.racing.take() {
+                for root in &roots {
+                    self.left.insert(root.clone(), found);
+                }
+                let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+                let id = self.add(&refs);
+                let reply = json!({"request": id, "state": "waiting", "roots": roots,
+                    "joined": true, "pending_files": files, "pending_bytes": bytes});
+                return (reply, Some(id));
+            }
             let confirmed = request["confirmed_roots"].as_array().map(|confirmed| {
                 let roots = confirmed.iter().filter_map(serde_json::Value::as_str);
                 roots
@@ -903,6 +916,7 @@ impl Spec {
             crashy: false,
             shutting_down: 0,
             ticking: None,
+            racing: None,
         })))
     }
 
@@ -3148,6 +3162,39 @@ fn a_first_ask_cut_off_is_asked_again_and_the_folder_indexes() {
             }));
             assert_eq!(asks(&daemon).len(), 2);
             assert!(!fell.get());
+        },
+    );
+}
+
+#[test]
+fn a_joined_request_with_nothing_pending_shows_its_track() {
+    use super::indexing::Folder as State;
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_joined_request_with_nothing_pending_shows_its_track",
+        |mut h| {
+            let folder = ready(&mut h);
+            let root = resolved(&folder);
+            // Nothing is left as the ask is estimated; then an identical request starts, finding
+            // files, and the ask joins it.
+            let spec = Spec::new();
+            spec.with(|d| {
+                d.left.insert(root.clone(), (0, 0));
+                d.racing = Some((2, 900));
+            });
+            let (_daemon, _sockets) = serving(&mut h, &spec, nothing);
+            open_k(&mut h);
+            let walking = tr("Indexing…");
+            assert!(
+                h.run_until(PATIENCE, |h| heading(h, &walking, Some(0.0))),
+                "{:?}",
+                folder_state(&h)
+            );
+            assert!(!h.run_until(POLLS, |h| folder_state(h) == Some(State::Indexed)));
+            spec.with(|d| d.progress(1, (1, 400), (2, 900)));
+            assert!(h.run_until(PATIENCE, following));
         },
     );
 }

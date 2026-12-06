@@ -204,6 +204,7 @@ fn folders_index_by_request_with_progress_and_searches_keep_to_a_folder() {
             id: 7,
             state: RequestState::Waiting,
             roots: roots.clone(),
+            joined: false,
             pending_files: Some(3),
         }))
     );
@@ -213,6 +214,7 @@ fn folders_index_by_request_with_progress_and_searches_keep_to_a_folder() {
             id: 7,
             state: RequestState::Paused,
             roots: roots.clone(),
+            joined: true,
             pending_files: None,
         }))
     );

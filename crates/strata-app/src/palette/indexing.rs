@@ -81,8 +81,8 @@ pub(super) struct Here {
     followed: Option<Followed>,
     /// How many times in a row the opening asked again for a request the daemon lost.
     retries: u8,
-    /// Nothing was left to index when the request was made: the folder shows indexed until
-    /// the request finds files after all.
+    /// Nothing was left to index when the opening's ask made its request: the folder shows
+    /// indexed until the request finds files after all.
     quiet: bool,
 }
 
@@ -207,7 +207,8 @@ impl Here {
             }
             Asked::Request(request) => {
                 self.roots = Some(request.roots.clone());
-                self.quiet = request.pending_files == Some(0);
+                // A request joined may have found more than the estimate.
+                self.quiet = !request.joined && request.pending_files == Some(0);
                 self.state = match request.state {
                     RequestState::Paused => Folder::Paused,
                     _ if self.quiet => Folder::Indexed,
