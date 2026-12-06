@@ -690,6 +690,8 @@ fn headings_read_as_dimmed_options_and_the_detail_pane_shows_the_whole_passage()
     let mut items = grouped();
     let passage = "the quick brown fox ".repeat(30);
     items[1].detail.clone_from(&passage);
+    items[3].detail = "4 left".to_owned();
+    items[5].detail = "in Documents".to_owned();
     let _ = palette.deliver(Answer::new(g, items).done(), &mut Tx::default());
     let mut rt = Runtime::new(
         Host::new(palette),
@@ -702,6 +704,19 @@ fn headings_read_as_dimmed_options_and_the_detail_pane_shows_the_whole_passage()
     assert_eq!(
         (role.as_deref(), name.as_deref()),
         (Some("list-box-option"), Some("In Documents, 3 of 9 files"))
+    );
+    // An action or a note is named by its label (and its detail), a result by its detail.
+    let names: Vec<_> = [1, 3, 5]
+        .map(|n| find_a11y(&rt, &option_key("p", n)).1)
+        .into_iter()
+        .collect();
+    assert_eq!(
+        names,
+        [
+            Some(passage.clone()),
+            Some("Show all, 4 left".to_owned()),
+            Some("Nothing else, in Documents".to_owned())
+        ]
     );
     let heading = rt
         .elements()

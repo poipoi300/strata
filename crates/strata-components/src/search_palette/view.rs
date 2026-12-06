@@ -724,8 +724,7 @@ fn result_row<S: 'static>(
         .child(rule(k.c.border_muted));
     col()
         .role("option")
-        // Strata names a row by its full path.
-        .label(item.access.clone().unwrap_or_else(|| item.detail.clone()))
+        .label(row_name(item))
         .focus_selected(active)
         .w_full()
         .h(look.row.palette)
@@ -734,6 +733,19 @@ fn result_row<S: 'static>(
         // `Menu` / `Shift+F10` from the focused search field's text-editing menu.
         .on_press_tx(move |s, tx| press_opt(s, tx))
         .child(pressable)
+}
+
+/// A row's accessible name, unless it sets its own: a result's detail (Strata names a result by
+/// its full path), or the label then the detail of any other row.
+fn row_name(item: &PaletteItem) -> String {
+    if let Some(name) = &item.access {
+        return name.clone();
+    }
+    match item.kind {
+        RowKind::Result => item.detail.clone(),
+        _ if item.detail.is_empty() => item.label.clone(),
+        _ => format!("{}, {}", item.label, item.detail),
+    }
 }
 
 /// A group's heading: its label, its detail at the end, and its progress track while it fills.
@@ -786,13 +798,9 @@ fn heading_row<S>(rows: &Rows<S>, item: &PaletteItem, progress: Option<f32>) -> 
         }
         None => el().w_full().h(TRACK),
     };
-    let access = match item.detail.is_empty() {
-        true => item.label.clone(),
-        false => format!("{}, {}", item.label, item.detail),
-    };
     col()
         .role("option")
-        .label(item.access.clone().unwrap_or(access))
+        .label(row_name(item))
         .disabled(true)
         .w_full()
         .h(HEADING_HEIGHT)
@@ -806,7 +814,7 @@ fn note_row<S>(rows: &Rows<S>, item: &PaletteItem) -> El {
     let k = &rows.look.kit;
     col()
         .role("option")
-        .label(item.access.clone().unwrap_or_else(|| item.detail.clone()))
+        .label(row_name(item))
         .disabled(true)
         .w_full()
         .h(rows.look.row.palette)
