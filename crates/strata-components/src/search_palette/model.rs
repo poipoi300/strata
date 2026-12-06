@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use super::data::{Answer, PaletteItem, PaletteQuery};
+use super::data::{Answer, PaletteItem, PaletteQuery, RowKind};
 use super::mode::PaletteMode;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,7 +97,7 @@ impl Model {
     }
 
     pub fn set_highlighted(&mut self, i: Option<usize>) {
-        self.highlighted = i.filter(|&i| i < self.shown.len());
+        self.highlighted = i.filter(|&i| selectable(&self.shown, i));
     }
 
     pub fn partial(&self) -> Option<&str> {
@@ -164,29 +164,30 @@ impl Model {
         let old_highlight = self.highlighted();
         let trimmed = self.asked.trim().to_owned();
         let query_changed = self.shown_text.as_deref() != Some(trimmed.as_str());
-        let highlight = if answer.items.is_empty() {
-            None
-        } else if query_changed {
-            Some(0)
+        let highlight = if query_changed {
+            nearest(&answer.items, 0)
         } else {
             let by_id = self
                 .highlighted()
                 .and_then(|i| self.shown.get(i))
-                .and_then(|old| answer.items.iter().position(|it| it.id == old.id));
-            Some(
-                by_id
-                    .or_else(|| self.highlighted.map(|i| i.min(answer.items.len() - 1)))
-                    .unwrap_or(0),
-            )
+                .and_then(|old| answer.items.iter().position(|it| it.id == old.id))
+                .filter(|&i| selectable(&answer.items, i));
+            by_id.or_else(|| nearest(&answer.items, self.highlighted.unwrap_or(0)))
         };
         let changed = self.shown != answer.items || query_changed;
         let n = answer.items.len();
+        // Assistive technology hears how many results there are, not rows around them.
+        let results = answer
+            .items
+            .iter()
+            .filter(|item| item.kind == RowKind::Result);
+        let found = results.count();
         self.shown = answer.items;
         self.shown_text = Some(trimmed);
         self.highlighted = highlight;
         self.partial = answer.partial;
-        if answer.done || (self.announced.is_none() && n > 0) {
-            self.announced = Some(n);
+        if answer.done || (self.announced.is_none() && found > 0) {
+            self.announced = Some(found);
         }
         // A list that wasn't showing mounts afresh, at its top.
         let follow = if !had_list || n == 0 {
@@ -230,16 +231,34 @@ impl Model {
         }
         self.navigated = true;
         let next = match self.highlighted() {
-            Some(i) => (i as i64 + i64::from(delta)).clamp(0, n as i64 - 1) as usize,
-            None => 0,
+            // The next row the highlight can rest on that way, or none: it stays.
+            Some(i) => {
+                let target = (i as i64 + i64::from(delta)).clamp(0, n as i64 - 1) as usize;
+                let toward = |j: &usize| selectable(&self.shown, *j);
+                let found = if delta < 0 {
+                    (target..i)
+                        .rev()
+                        .find(toward)
+                        .or_else(|| (0..target).rev().find(toward))
+                } else {
+                    (i + 1..=target)
+                        .find(toward)
+                        .or_else(|| (target + 1..n).find(toward))
+                };
+                Some(found.unwrap_or(i))
+            }
+            None => nearest(&self.shown, 0),
         };
-        self.highlighted = Some(next);
-        true
+        self.highlighted = next;
+        next.is_some()
     }
 
     /// Highlights the result `id` (a right-click on its row).
     pub fn highlight_id(&mut self, id: &str) -> Option<usize> {
         let i = self.shown.iter().position(|it| it.id == id)?;
+        if !selectable(&self.shown, i) {
+            return None;
+        }
         self.highlighted = Some(i);
         Some(i)
     }
@@ -271,4 +290,17 @@ impl Model {
             Phase::NoResults(mode.no_results.clone())
         }
     }
+}
+
+/// Whether the highlight can rest on row `i` of `items`.
+fn selectable(items: &[PaletteItem], i: usize) -> bool {
+    items.get(i).is_some_and(|item| item.kind.selectable())
+}
+
+/// The row nearest `i` the highlight can rest on, looking down first.
+fn nearest(items: &[PaletteItem], i: usize) -> Option<usize> {
+    let i = i.min(items.len().saturating_sub(1));
+    (i..items.len())
+        .find(|&j| selectable(items, j))
+        .or_else(|| (0..i).rev().find(|&j| selectable(items, j)))
 }

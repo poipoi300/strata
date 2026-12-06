@@ -11,7 +11,7 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use data::{Answer, PaletteItem, PaletteQuery};
+pub use data::{Answer, PaletteItem, PaletteQuery, RowKind};
 pub use intent::{By, PaletteIntent, Via};
 pub use mode::{Hint, IdleText, PaletteMode, ResultKind};
 pub use model::Phase;
@@ -29,6 +29,12 @@ pub const PAD_X: f32 = 18.0;
 
 /// The results area's height (`.search-results-scroll` and the stack's 360 px).
 pub const RESULTS_HEIGHT: f32 = 360.0;
+
+/// A group heading's height.
+pub const HEADING_HEIGHT: f32 = 30.0;
+
+/// The detail pane's height ([`PaletteMode::details`]): a path and five lines of passage.
+pub const DETAILS_HEIGHT: f32 = 112.0;
 
 /// The footer's height (`.search-footer`'s `min-height`).
 pub const FOOTER_HEIGHT: f32 = 34.0;

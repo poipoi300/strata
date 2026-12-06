@@ -96,6 +96,14 @@ pub(super) fn on_key(
         }
         return (st.escape(), true);
     }
+    if chords.info.iter().any(|c| c.matches_tx(ev, tx)) {
+        if tx.key_repeat() {
+            return (Polled::default(), true);
+        }
+        let polled = st.info();
+        let taken = !polled.intents.is_empty();
+        return (polled, taken);
+    }
     if chords.switch.iter().any(|c| c.matches_tx(ev, tx)) {
         if tx.key_repeat() {
             return (Polled::default(), true);
@@ -141,7 +149,10 @@ pub(super) fn on_key(
                 polled.changed = true;
                 if let Some(i) = st.highlighted() {
                     st.mark_own_scroll();
-                    tx.scroll_into_view_in(results, super::option_key(key, i));
+                    // The first row that can be highlighted brings the headings above it along.
+                    let first = !st.items()[..i].iter().any(|it| it.kind.selectable());
+                    let row = if first { 0 } else { i };
+                    tx.scroll_into_view_in(results, super::option_key(key, row));
                 }
             }
             (polled, true)

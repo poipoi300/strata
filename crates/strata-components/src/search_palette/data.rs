@@ -9,9 +9,33 @@ use strata_kit::icons::IconName;
 
 use crate::contract::{OwnedGlyph, ThumbKey};
 
+/// What a row is: a result to open, or one of the rows that group and explain results.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum RowKind {
+    /// Enter or a click opens it, and the palette closes.
+    #[default]
+    Result,
+    /// Enter or a click asks the host to act on it ([`super::PaletteIntent::Act`]); the palette
+    /// stays open.
+    Action,
+    /// A group's heading, never highlighted: its label, its detail at the end, and how far the
+    /// host has got filling the group (0 to 1), while it still is.
+    Heading { progress: Option<f32> },
+    /// A line that only informs: drawn as a result, never highlighted or opened.
+    Note,
+}
+
+impl RowKind {
+    /// Whether the highlight can rest on it.
+    pub fn selectable(self) -> bool {
+        matches!(self, RowKind::Result | RowKind::Action)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaletteItem {
     pub id: String,
+    pub kind: RowKind,
     /// The first line: the name.
     pub label: String,
     /// Byte ranges of `label` the query matched, drawn in the accent.
@@ -31,6 +55,8 @@ pub struct PaletteItem {
     pub badge: Option<String>,
     /// The row's accessible name when it isn't `detail`.
     pub access: Option<String>,
+    /// Where the result lies, over its whole detail in the mode's detail pane.
+    pub path: Option<String>,
 }
 
 impl PaletteItem {
@@ -38,6 +64,7 @@ impl PaletteItem {
     pub fn new(id: impl Into<String>, label: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             id: id.into(),
+            kind: RowKind::Result,
             label: label.into(),
             matched: Vec::new(),
             detail: detail.into(),
@@ -49,7 +76,23 @@ impl PaletteItem {
             thumb: None,
             badge: None,
             access: None,
+            path: None,
         }
+    }
+
+    /// A group's heading `id`, reading `label` with `detail` at its end.
+    pub fn heading(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::new(id, label, detail).kind(RowKind::Heading { progress: None })
+    }
+
+    /// The same row, of `kind`.
+    pub fn kind(mut self, kind: RowKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// The same result with `ranges` of its label matched.
@@ -109,6 +152,12 @@ impl PaletteItem {
     /// The same result with `badge` after its label.
     pub fn badge(mut self, badge: impl Into<String>) -> Self {
         self.badge = Some(badge.into());
+        self
+    }
+
+    /// The same result, lying at `path`.
+    pub fn path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
         self
     }
 

@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use rune::{TextEdit, Tx};
 
-use super::data::{Answer, PaletteItem};
+use super::data::{Answer, PaletteItem, RowKind};
 use super::intent::{By, PaletteIntent, Via};
 use super::mode::{Hint, PaletteMode};
 use super::model::{Follow, Model, Phase};
@@ -249,9 +249,15 @@ impl PaletteState {
         true
     }
 
+    /// The kind of the row `id` shown, while open.
+    fn kind_of(&self, id: &str) -> Option<RowKind> {
+        let item = self.items().iter().find(|it| it.id == id);
+        item.filter(|_| self.is_open()).map(|it| it.kind)
+    }
+
     /// Opens the result `id`'s containing folder: the host's result menu.
     pub fn reveal(&mut self, id: &str, tx: &mut Tx) -> Polled {
-        if !self.is_open() || !self.items().iter().any(|it| it.id == id) {
+        if self.kind_of(id) != Some(RowKind::Result) {
             return Polled::default();
         }
         self.finish(PaletteIntent::Reveal { id: id.to_owned() }, By::Reveal, tx)
@@ -319,10 +325,16 @@ impl PaletteState {
         }
     }
 
-    /// Opens result `id`.
+    /// Opens result `id`, or acts on action row `id`.
     pub(crate) fn choose(&mut self, id: &str, new_tab: bool, via: Via, tx: &mut Tx) -> Polled {
-        if !self.is_open() || !self.items().iter().any(|it| it.id == id) {
-            return Polled::default();
+        match self.kind_of(id) {
+            Some(RowKind::Result) => {}
+            Some(RowKind::Action) if via != Via::Middle => {
+                let mut out = Polled::changed();
+                out.push(PaletteIntent::Act { id: id.to_owned() });
+                return out;
+            }
+            _ => return Polled::default(),
         }
         let intent = PaletteIntent::Open {
             id: id.to_owned(),
@@ -349,7 +361,7 @@ impl PaletteState {
 
     /// A right-click on result `id`.
     pub(crate) fn menu(&mut self, id: &str, at: Point) -> Polled {
-        if !self.is_open() || self.model.highlight_id(id).is_none() {
+        if self.kind_of(id) != Some(RowKind::Result) || self.model.highlight_id(id).is_none() {
             return Polled::default();
         }
         let mut out = Polled::changed();
@@ -357,6 +369,16 @@ impl PaletteState {
             id: id.to_owned(),
             at,
         });
+        out
+    }
+
+    /// The info button or key: the host shows what lies behind it.
+    pub(crate) fn info(&self) -> Polled {
+        if self.mode.as_ref().is_none_or(|mode| mode.info.is_none()) {
+            return Polled::default();
+        }
+        let mut out = Polled::changed();
+        out.push(PaletteIntent::Info);
         out
     }
 }

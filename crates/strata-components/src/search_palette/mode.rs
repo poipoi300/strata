@@ -69,6 +69,12 @@ pub struct PaletteMode {
     pub partial: String,
     /// The footer's key hints, in order.
     pub hints: Vec<Hint>,
+    /// The accessible name of a pane under the list that shows the highlighted result's path
+    /// and whole detail, which its row cuts short; no pane when `None`.
+    pub details: Option<String>,
+    /// The accessible name of an info button at the end of the bar, which emits
+    /// [`super::PaletteIntent::Info`]; no button when `None`.
+    pub info: Option<String>,
     /// What assistive technology hears for `n` results (a hidden polite live region).
     pub count: fn(usize) -> String,
 }
@@ -117,6 +123,8 @@ impl PaletteMode {
             busy: "Indexing files…".to_owned(),
             partial: "Partial results".to_owned(),
             hints: hints(),
+            details: None,
+            info: None,
             count: english_count,
         }
     }
@@ -137,6 +145,8 @@ impl PaletteMode {
             busy: "Searching…".to_owned(),
             partial: "Partial results".to_owned(),
             hints: hints(),
+            details: None,
+            info: None,
             count: english_count,
         }
     }

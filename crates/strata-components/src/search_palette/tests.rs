@@ -51,6 +51,7 @@ struct Host {
     return_focus: Option<&'static str>,
     show_view: bool,
     switch: Vec<rune::Chord>,
+    info: Vec<rune::Chord>,
     heard: Vec<PaletteIntent>,
 }
 impl Host {
@@ -64,6 +65,7 @@ impl Host {
             return_focus: None,
             show_view: false,
             switch: Vec::new(),
+            info: Vec::new(),
             heard: Vec::new(),
         }
     }
@@ -76,6 +78,7 @@ fn host_view(h: &Host, _: &mut Cx<Host>) -> El {
         .field_menu(h.field_menu)
         .reduced_motion(true)
         .switch_keys(h.switch.clone())
+        .info_keys(h.info.clone())
         .on_intent(|h: &mut Host, intent, _| h.heard.push(intent));
     if let Some(t) = h.return_focus {
         p = p.return_focus_on_open(t);
@@ -553,4 +556,186 @@ fn badged_rows_keep_their_accessible_name() {
         (badged.as_deref(), plain.as_deref()),
         (Some("/home/u/a.pdf"), Some("/home/u/b"))
     );
+}
+
+/// A heading, two results, an action, another heading, a note and a result.
+fn grouped() -> Vec<PaletteItem> {
+    vec![
+        PaletteItem::heading("here", "In Documents", "3 of 9 files").kind(RowKind::Heading {
+            progress: Some(0.25),
+        }),
+        PaletteItem::new("a", "a.pdf", "first passage").path("/home/u/a.pdf"),
+        PaletteItem::new("b", "b.pdf", "second passage"),
+        PaletteItem::new("more", "Show all", "").kind(RowKind::Action),
+        PaletteItem::heading("else", "Elsewhere", ""),
+        PaletteItem::new("note", "Nothing else", "").kind(RowKind::Note),
+        PaletteItem::new("c", "c.pdf", "third passage"),
+    ]
+}
+
+#[test]
+fn the_highlight_skips_headings_and_notes() {
+    let (mut palette, g) = typed("fox");
+    let _ = palette.deliver(Answer::new(g, grouped()).done(), &mut Tx::default());
+    assert_eq!(palette.highlighted(), Some(1));
+    // Only results count for assistive technology.
+    assert_eq!(palette.announced(), Some(3));
+    let mut walked = Vec::new();
+    for delta in [1, 1, 1, 1, -1, -1, -1, -1] {
+        assert!(palette.step(delta));
+        walked.push(palette.highlighted().unwrap());
+    }
+    assert_eq!(walked, [2, 3, 6, 6, 3, 2, 1, 1]);
+    palette.set_highlighted(Some(4));
+    assert_eq!(palette.highlighted(), None);
+
+    // A batch without the highlighted row moves it to the nearest one it can rest on.
+    palette.set_highlighted(Some(6));
+    let fewer = grouped().into_iter().take(5).collect();
+    let _ = palette.deliver(Answer::new(g, fewer), &mut Tx::default());
+    assert_eq!(palette.highlighted(), Some(3));
+
+    // Nothing to rest on: no highlight, and the arrows do nothing.
+    let headings = vec![PaletteItem::heading("here", "In Documents", "")];
+    let _ = palette.deliver(Answer::new(g, headings), &mut Tx::default());
+    assert_eq!(palette.highlighted(), None);
+    assert!(!palette.step(1));
+}
+
+#[test]
+fn action_rows_act_in_place_and_only_results_open_reveal_or_get_menus() {
+    let (mut palette, g) = typed("fox");
+    let _ = palette.deliver(Answer::new(g, grouped()), &mut Tx::default());
+    let tx = &mut Tx::default();
+    let acted = palette.choose("more", false, Via::Click, tx);
+    assert_eq!(acted.intents, [PaletteIntent::Act { id: "more".into() }]);
+    assert!(palette.is_open());
+    let at = Point::new(0.0, 0.0);
+    for id in ["more", "here", "note"] {
+        assert_eq!(palette.reveal(id, tx), Polled::default(), "{id}");
+        assert_eq!(palette.menu(id, at), Polled::default(), "{id}");
+    }
+    for id in ["here", "note"] {
+        assert_eq!(palette.choose(id, false, Via::Click, tx), Polled::default());
+    }
+    assert_eq!(
+        palette.choose("more", true, Via::Middle, tx),
+        Polled::default()
+    );
+
+    // Enter on an action acts on it too.
+    assert!(palette.step(1) && palette.step(1));
+    let entered = palette.open_highlighted(false, tx);
+    assert_eq!(entered.intents, [PaletteIntent::Act { id: "more".into() }]);
+    let opened = palette.choose("a", false, Via::Key, tx);
+    assert!(matches!(opened.intents[0], PaletteIntent::Open { ref id, .. } if id == "a"));
+    assert!(!palette.is_open());
+}
+
+#[test]
+fn the_info_button_and_keys_ask_only_where_the_mode_has_info() {
+    let ctrl_i = KeyEvent {
+        key: Key::Text("i".into()),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    };
+    for info in [None, Some("Index details")] {
+        let mut palette = PaletteState::new();
+        let mut mode = search();
+        mode.info = info.map(str::to_owned);
+        let _ = palette.open(mode);
+        let mut h = Host::new(palette);
+        h.info = vec![rune::Chord::parse("ctrl+i").expect("a chord")];
+        let mut rt = Runtime::new(h, host_view, (960.0, 640.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.key(ctrl_i.clone());
+        rt.frame(1.0 / 60.0);
+        let heard = |rt: &Runtime<Host>| {
+            let heard = &rt.state.heard;
+            heard.iter().filter(|i| **i == PaletteIntent::Info).count()
+        };
+        let button = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("p-info"));
+        let Some(name) = info else {
+            assert!(button.is_none());
+            assert_eq!(heard(&rt), 0);
+            continue;
+        };
+        assert_eq!(heard(&rt), 1);
+        let (role, label, _, _) = find_a11y(&rt, "p-info");
+        assert_eq!(
+            (role.as_deref(), label.as_deref()),
+            (Some("button"), Some(name))
+        );
+        let [x, y, w, h] = button.expect("the info button").visible;
+        rt.button_down(x + w / 2.0, y + h / 2.0, PointerButton::Primary);
+        rt.button_up(x + w / 2.0, y + h / 2.0, PointerButton::Primary);
+        rt.frame(2.0 / 60.0);
+        assert_eq!(heard(&rt), 2);
+        assert!(rt.state.palette.is_open());
+    }
+}
+
+#[test]
+fn headings_read_as_dimmed_options_and_the_detail_pane_shows_the_whole_passage() {
+    let mut palette = PaletteState::new();
+    let mut mode = search();
+    mode.details = Some("Passage".to_owned());
+    let _ = palette.open(mode);
+    let g = query(&palette.set_query("fox")).generation;
+    let mut items = grouped();
+    let passage = "the quick brown fox ".repeat(30);
+    items[1].detail.clone_from(&passage);
+    let _ = palette.deliver(Answer::new(g, items).done(), &mut Tx::default());
+    let mut rt = Runtime::new(
+        Host::new(palette),
+        host_view,
+        (960.0, 640.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (role, name, _, _) = find_a11y(&rt, &option_key("p", 0));
+    assert_eq!(
+        (role.as_deref(), name.as_deref()),
+        (Some("list-box-option"), Some("In Documents, 3 of 9 files"))
+    );
+    let heading = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.label.as_deref() == Some("In Documents, 3 of 9 files"))
+        .expect("the heading");
+    assert!(!heading.focusable);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("p-progress-here"))
+    );
+
+    // The pane holds the highlighted result's path and whole passage, scrolled afresh for
+    // each result; nothing for an action.
+    let shown = |rt: &Runtime<Host>| {
+        let pane = find(rt, "p-details").path;
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.path.starts_with(&pane))
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(find_a11y(&rt, "p-details").1.as_deref(), Some("Passage"));
+    assert_eq!(shown(&rt), ["/home/u/a.pdf".to_owned(), passage]);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("p-details-a"))
+    );
+    rt.update(|h, _| assert!(h.palette.step(1)));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(shown(&rt), ["second passage"]);
+    rt.update(|h, _| assert!(h.palette.step(1)));
+    rt.frame(2.0 / 60.0);
+    assert!(shown(&rt).is_empty());
 }
