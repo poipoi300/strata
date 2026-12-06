@@ -1579,13 +1579,23 @@ fn a_large_folder_waits_until_the_user_agrees_once_a_session() {
             close_k(&mut h);
 
             // 4. Agreed once, the folder indexes without asking the user again this session: the
-            // first ask confirms it.
+            // daemon names the folders the user agreed to, and they are confirmed at once.
             spec.with(|d| d.left.insert(root.clone(), (2, large)));
             let before = asks(&daemon).len();
+            let asked_user = std::cell::Cell::new(false);
             open_k(&mut h);
-            assert!(h.run_until(PATIENCE, |_| jobs(&spec).len() == 2));
-            assert_eq!(asks(&daemon)[before], ask_for(folder.path(), Some(&root)));
-            assert!(item(&h, ":index").is_none());
+            assert!(h.run_until(PATIENCE, |h| {
+                asked_user.set(asked_user.get() || item(h, ":index").is_some());
+                jobs(&spec).len() == 2
+            }));
+            assert_eq!(
+                asks(&daemon)[before..],
+                [
+                    ask_for(folder.path(), None),
+                    ask_for(folder.path(), Some(&root))
+                ]
+            );
+            assert!(!asked_user.get());
         },
     );
 }
@@ -2953,6 +2963,67 @@ fn a_folders_menu_closes_once_its_folder_leaves_the_index() {
             removed.store(true, Ordering::SeqCst);
             assert!(h.run_until(PATIENCE, |h| {
                 item(h, &folder_row).is_none() && !h.app().palette.menu.is_open()
+            }));
+        },
+    );
+}
+
+#[test]
+fn a_reopened_alias_searches_as_listed_until_its_ask_answers() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_reopened_alias_searches_as_listed_until_its_ask_answers",
+        |mut h| {
+            let folder = ready(&mut h);
+            let base = std::path::PathBuf::from(resolved(&folder));
+            let (first, second) = (base.join("first"), base.join("second"));
+            std::fs::create_dir_all(&first).unwrap();
+            std::fs::create_dir_all(&second).unwrap();
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&first, &link).unwrap();
+            // A search in a folder finds a passage there.
+            let within = |request: &Request| {
+                let hits: Vec<_> = request["roots"][0]
+                    .as_str()
+                    .map(|folder| passage(format!("{folder}/note.md")))
+                    .into_iter()
+                    .collect();
+                serde_json::json!({"mode": "fts", "hits": hits})
+            };
+            let spec = Spec::new();
+            let (daemon, _sockets) = serving(&mut h, &spec, within);
+            let (first, second) = (first.to_string_lossy(), second.to_string_lossy());
+            list(&mut h, &link);
+            open_k(&mut h);
+            type_q(&mut h, "quarterly");
+            assert!(h.run_until(PATIENCE, |h| found_in(h, &first) == 1));
+            close_k(&mut h);
+
+            // The link comes to name another folder. Opened again, its ask on its way, the
+            // folder's search keeps to the folder as listed: nothing of the folder it named
+            // before shows.
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&*second, &link).unwrap();
+            spec.with(|d| d.hold_asks = true);
+            let searched = daemon.heard("search").len();
+            open_k(&mut h);
+            type_q(&mut h, "quarterly");
+            let scoped = |daemon: &FakeIndex| {
+                let searches = daemon.heard("search");
+                let mut within = searches[searched..]
+                    .iter()
+                    .filter(|r| r.get("roots").is_some());
+                within.next().map(|search| search["roots"].clone())
+            };
+            assert!(h.run_until(PATIENCE, |_| scoped(&daemon).is_some()));
+            assert_eq!(scoped(&daemon), Some(serde_json::json!([link])));
+            assert!(!h.run_until(POLLS, |h| found_in(h, &first) > 0));
+
+            // Its ask answers: the search moves to the folder the link names now.
+            spec.with(|d| d.hold_asks = false);
+            assert!(h.run_until(PATIENCE, |h| {
+                found_in(h, &second) == 1 && found_in(h, &first) == 0
             }));
         },
     );

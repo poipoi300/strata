@@ -4,14 +4,15 @@
 //! there yet, its progress in files and bytes on the folder's heading.
 //!
 //! The daemon owns each request. Each opening asks it to index the folder without waiting, then
-//! follows the request it names, new or joined, by id in `status`. The daemon asks first about
-//! more than [`LARGE`] to index, a home folder, the root or a network share; once the user agrees,
-//! every window of this process goes ahead with those folders, as the daemon resolved them,
-//! until the folder resolves elsewhere.
+//! follows the request it names, new or joined, by id in `status`: only the daemon's answer to
+//! the opening's own ask says which folders and request it stands for. The daemon asks first
+//! about more than [`LARGE`] to index, a home folder, the root or a network share; once the user
+//! agrees, every window of this process confirms those folders, as the daemon resolved them,
+//! when it names them.
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -68,8 +69,9 @@ pub(super) struct Here {
     token: u64,
     /// The folder as the active column lists it: what the daemon is asked to index.
     listed: PathBuf,
-    /// The folder as the daemon last resolved it: what its searches keep to.
-    resolved: Option<PathBuf>,
+    /// The folders the daemon named in its last answer to the opening's ask: what the folder's
+    /// searches keep to, and what agreeing confirms.
+    roots: Option<Vec<PathBuf>>,
     state: Folder,
     /// The request followed, once the daemon named one.
     followed: Option<Followed>,
@@ -126,22 +128,15 @@ impl Indexing {
     }
 }
 
-/// What the user agreed to index, for all this process's windows (on the UI thread).
-#[derive(Default)]
-struct Consents {
-    /// The folders, as the daemon resolved them, the user agreed to index this session.
-    agreed: HashSet<BTreeSet<PathBuf>>,
-    /// The folders the daemon last named for each folder as listed.
-    named: HashMap<PathBuf, Vec<PathBuf>>,
-}
-
 thread_local! {
-    static CONSENTS: RefCell<Consents> = RefCell::default();
+    /// The folders, as the daemon resolved them, the user agreed to index this session, for all
+    /// this process's windows.
+    static AGREED: RefCell<HashSet<BTreeSet<PathBuf>>> = RefCell::default();
     static TICKETS: Cell<u64> = const { Cell::new(0) };
 }
 
-fn consents<T>(with: impl FnOnce(&mut Consents) -> T) -> T {
-    CONSENTS.with_borrow_mut(with)
+fn agreed(roots: &BTreeSet<PathBuf>) -> bool {
+    AGREED.with_borrow(|agreed| agreed.contains(roots))
 }
 
 fn set(roots: &[PathBuf]) -> BTreeSet<PathBuf> {
@@ -157,15 +152,18 @@ pub(super) fn ticket() -> u64 {
 }
 
 impl Here {
-    /// The folder as its searches keep to: resolved, or as listed until the daemon says.
+    /// The folder as its searches keep to: as the daemon resolved it for this opening, or as
+    /// listed until it says.
     fn folder(&self) -> &Path {
-        self.resolved.as_deref().unwrap_or(&self.listed)
+        let roots = self.roots.as_deref().and_then(<[PathBuf]>::first);
+        roots.unwrap_or(&self.listed)
     }
 
-    /// The daemon named `roots` for the folder.
-    fn named(&mut self, roots: &[PathBuf]) {
-        self.resolved = roots.first().cloned();
-        consents(|consents| consents.named.insert(self.listed.clone(), roots.to_vec()));
+    /// The folders the opening confirms when it asks: those the daemon named, if the user
+    /// agreed to them.
+    fn confirmed(&self) -> Option<Vec<PathBuf>> {
+        let roots = self.roots.as_ref()?;
+        agreed(&set(roots)).then(|| roots.clone())
     }
 
     /// The daemon answered the opening's ask, which `confirmed` the folders named: when to call
@@ -173,11 +171,10 @@ impl Here {
     fn asked(&mut self, asked: Asked, confirmed: Option<&[PathBuf]>) -> Option<Duration> {
         match asked {
             Asked::Consent(consent) => {
-                self.named(&consent.roots);
+                self.roots = Some(consent.roots.clone());
                 let roots = set(&consent.roots);
-                let agreed = consents(|consents| consents.agreed.contains(&roots));
                 // Agreed meanwhile, here or in another window: asked again, confirmed.
-                if agreed && confirmed.is_none_or(|confirmed| set(confirmed) != roots) {
+                if agreed(&roots) && confirmed.is_none_or(|confirmed| set(confirmed) != roots) {
                     return Some(Duration::ZERO);
                 }
                 self.state = Folder::Waiting {
@@ -189,7 +186,7 @@ impl Here {
                 Some(WAITING)
             }
             Asked::Request(request) => {
-                self.named(&request.roots);
+                self.roots = Some(request.roots.clone());
                 self.quiet = request.pending_files == Some(0);
                 self.state = match request.state {
                     RequestState::Paused => Folder::Paused,
@@ -242,7 +239,7 @@ impl Here {
             });
             return self.read(status, now);
         }
-        if consents(|consents| consents.agreed.contains(&roots)) {
+        if agreed(&roots) {
             self.state = Folder::Indexing(None);
             return (Some(Duration::ZERO), false);
         }
@@ -335,7 +332,7 @@ fn current_folder(app: &App) -> Option<PathBuf> {
 
 /// Contents mode opened over the active column's folder: a new opening asks the daemon now,
 /// showing the folder indexed, indexing or paused as the last one over it did until it answers.
-/// Only the daemon's answer asks the user.
+/// Only the daemon's answer asks the user, or says which folders the opening searches.
 pub(super) fn open(app: &mut App) {
     let listed = current_folder(app);
     let indexing = &mut app.palette.contents.indexing;
@@ -351,11 +348,10 @@ pub(super) fn open(app: &mut App) {
             Folder::Indexed | Folder::Indexing(_) | Folder::Paused
         )
     });
-    let resolved = consents(|consents| consents.named.get(&listed)?.first().cloned());
     indexing.here = Some(Here {
         token: ticket(),
         listed,
-        resolved,
+        roots: None,
         state: state.unwrap_or(Folder::Checking),
         followed: None,
         retries: 0,
@@ -401,15 +397,9 @@ pub(super) fn poll(app: &mut App, tx: &mut Tx) {
         return;
     }
     let token = here.token;
-    // The folders the user agreed to, if the daemon last named those.
     let waiting = matches!(here.state, Folder::Waiting { .. });
-    let ask = (here.followed.is_none() && !waiting).then(|| {
-        let confirmed = consents(|consents| {
-            let named = consents.named.get(&here.listed)?;
-            consents.agreed.contains(&set(named)).then(|| named.clone())
-        });
-        (here.listed.clone(), confirmed)
-    });
+    let ask =
+        (here.followed.is_none() && !waiting).then(|| (here.listed.clone(), here.confirmed()));
     indexing.due = None;
     indexing.calling = Some(token);
     let index = app.palette.contents.index.clone();
@@ -478,7 +468,7 @@ pub(super) fn agree(app: &mut App, tx: &mut Tx) -> bool {
         return false;
     };
     let roots = set(roots);
-    consents(|consents| consents.agreed.insert(roots));
+    AGREED.with_borrow_mut(|agreed| agreed.insert(roots));
     here.state = Folder::Indexing(None);
     indexing.due = Some(Instant::now());
     tx.wake_after(Duration::ZERO);
