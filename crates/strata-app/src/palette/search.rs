@@ -355,9 +355,14 @@ fn show(app: &mut App, tx: &mut Tx) -> bool {
     if let Some(partial) = partial {
         answer = answer.partial(partial);
     }
-    let chosen = (app.palette.here.chosen.as_ref())
-        .filter(|(_, asked)| *asked == generation)
-        .is_some_and(|(id, _)| app.palette.found.contains_key(id));
+    // A right-clicked row that left the results is no longer the user's choice.
+    let palette = &mut app.palette;
+    let gone =
+        |(id, asked): &(String, u64)| *asked != generation || !palette.found.contains_key(id);
+    if palette.here.chosen.as_ref().is_some_and(gone) {
+        palette.here.chosen = None;
+    }
+    let chosen = palette.here.chosen.is_some();
     let changed = app.palette.state.deliver(answer, tx).changed;
     if appeared && !chosen && !app.palette.state.navigated() {
         app.palette.state.set_highlighted(Some(1));

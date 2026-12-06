@@ -3589,10 +3589,37 @@ fn ctrl_k_lists_names_in_the_folder_first_with_their_thumbnails() {
             assert_eq!(highlighted(&h), Some(path(&pictures[0])));
             close_k(&mut h);
 
-            // 5. Through a symbolic link, results (found at their real paths) show as ranked.
+            // A right-clicked row that leaves the results stops being a choice, even if it
+            // comes back.
+            let others: Vec<_> = (1..=3)
+                .map(|n| home.join(format!("pairing-other{n}.png")))
+                .collect();
+            let outsiders = move |n: usize| others[..n].iter().map(|p| item(p)).collect::<Vec<_>>();
+            let third = path(&home.join("pairing-other3.png"));
+            query(&mut h, "pairing-");
+            h.runtime().update(move |a, tx| {
+                super::search::answer(a, outsiders(3), false, tx);
+                right_click(a, tx, third);
+                super::search::answer(a, outsiders(2), false, tx);
+                let mut every = all();
+                every.extend(outsiders(3));
+                super::search::answer(a, every, true, tx);
+            });
+            assert_eq!(highlighted(&h), Some(path(&pictures[0])));
+            close_k(&mut h);
+
+            // 5. Through a symbolic link, results (found at their real paths) show as ranked,
+            // as from a folder holding none of them.
+            let empty = home.join("empty");
+            std::fs::create_dir(&empty).unwrap();
+            open(&mut h, &empty);
+            query(&mut h, "pairing-");
+            let ranked = ids(&h);
+            assert_eq!(ranked.len(), 11);
+            close_k(&mut h);
             open(&mut h, &home.join("alias"));
             query(&mut h, "pairing-");
-            assert!(ids(&h).iter().all(|id| !id.starts_with(':')));
+            assert_eq!(ids(&h), ranked);
             close_k(&mut h);
 
             // 6. A link to a folder above is not in the folder it leads to.
