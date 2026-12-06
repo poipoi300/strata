@@ -671,6 +671,9 @@ struct Daemon {
     stale_answered: bool,
     /// The daemon restarts after each ask to index.
     crashy: bool,
+    /// Asks to index left to refuse as the daemon shuts down; after the last, it is back,
+    /// restarted.
+    shutting_down: u32,
     /// The request that finishes one more file at each status read.
     ticking: Option<u64>,
 }
@@ -895,6 +898,7 @@ impl Spec {
             stale: false,
             stale_answered: false,
             crashy: false,
+            shutting_down: 0,
             ticking: None,
         })))
     }
@@ -991,6 +995,19 @@ impl Spec {
             request.get("confirm").is_some() || request.get("confirmed_roots").is_some();
         if wait && confirming {
             return refused("invalid_request", "confirm asks for wait false");
+        }
+        let shutting = self.with(|daemon| {
+            if daemon.shutting_down == 0 {
+                return false;
+            }
+            daemon.shutting_down -= 1;
+            if daemon.shutting_down == 0 {
+                daemon.restart();
+            }
+            true
+        });
+        if shutting {
+            return refused("shutting_down", "media-index is stopping");
         }
         self.wait_while(|daemon| daemon.hold_asks);
         let (reply, id, instance, crashy) = self.with(|daemon| {
@@ -1755,21 +1772,91 @@ fn a_paused_request_shows_its_folder_paused_until_indexing_resumes_and_ends() {
 }
 
 #[test]
-fn a_failed_request_says_why_and_is_not_asked_again() {
+fn a_failed_request_says_why_and_is_neither_read_nor_asked_again() {
     hosted_in(
         MODULE,
         "columns",
-        "a_failed_request_says_why_and_is_not_asked_again",
+        "a_failed_request_says_why_and_is_neither_read_nor_asked_again",
         |mut h| {
             let _folder = ready(&mut h);
             let spec = Spec::new();
             let (daemon, _sockets) = serving(&mut h, &spec, nothing);
             open_k(&mut h);
             assert!(h.run_until(PATIENCE, |_| jobs(&spec) == [(1, "running")]));
+            spec.with(|d| d.fail(1, "No space left on device"));
+            let words = format!("{} · No space left on device", tr("Could not index"));
+            assert!(h.run_until(PATIENCE, |h| heading(h, &words, None)));
+            let reads = daemon.heard("status").len();
+            assert!(!h.run_until(POLLS, |_| {
+                asks(&daemon).len() > 1 || daemon.heard("status").len() > reads
+            }));
+        },
+    );
+}
+
+#[test]
+fn a_folder_asked_while_the_daemon_shuts_down_is_indexed_once_it_is_back() {
+    use super::indexing::Folder as State;
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_folder_asked_while_the_daemon_shuts_down_is_indexed_once_it_is_back",
+        |mut h| {
+            let _folder = ready(&mut h);
+            // The daemon refuses the first ask as it shuts down, then is back, restarted.
+            let spec = Spec::new();
+            spec.with(|d| d.shutting_down = 1);
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            let fell = std::cell::Cell::new(false);
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |h| {
+                fell.set(fell.get() || failed(h));
+                jobs(&spec) == [(1, "running")]
+            }));
+            assert_eq!(spec.with(|d| d.instance), 2);
+            spec.with(|d| d.end(1));
+            assert!(h.run_until(PATIENCE, |h| {
+                fell.set(fell.get() || failed(h));
+                folder_state(h) == Some(State::Indexed)
+            }));
+            assert_eq!(asks(&daemon).len(), 2);
+            assert!(!fell.get());
+        },
+    );
+}
+
+#[test]
+fn a_request_cancelled_as_the_daemon_shuts_down_is_asked_for_again_once_it_is_back() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_request_cancelled_as_the_daemon_shuts_down_is_asked_for_again_once_it_is_back",
+        |mut h| {
+            let _folder = ready(&mut h);
+            let spec = Spec::new();
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |_| jobs(&spec) == [(1, "running")]));
+            spec.with(|d| d.progress(1, (1, 400), (2, 900)));
+            assert!(h.run_until(PATIENCE, following));
+
+            // The daemon, shutting down, cancels the request: that shows, and the folder is
+            // read on without asking again.
             spec.with(|d| d.fail(1, "cancelled"));
             let words = format!("{} · cancelled", tr("Could not index"));
             assert!(h.run_until(PATIENCE, |h| heading(h, &words, None)));
-            assert!(!h.run_until(POLLS, |_| asks(&daemon).len() > 1));
+            let reads = daemon.heard("status").len();
+            assert!(h.run_until(PATIENCE, |_| daemon.heard("status").len() > reads + 1));
+            assert_eq!(asks(&daemon).len(), 1);
+
+            // It is back, restarted: the folder is asked again and indexes.
+            spec.with(Daemon::restart);
+            assert!(h.run_until(PATIENCE, |_| {
+                asks(&daemon).len() == 2 && jobs(&spec) == [(1, "running")]
+            }));
+            spec.with(|d| d.progress(1, (1, 400), (2, 900)));
+            assert!(h.run_until(PATIENCE, following));
         },
     );
 }

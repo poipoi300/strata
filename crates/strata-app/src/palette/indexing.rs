@@ -204,7 +204,20 @@ impl Here {
                 });
                 Some(Duration::ZERO)
             }
+            Asked::ShuttingDown => self.lost(POLL),
         }
+    }
+
+    /// The daemon lost the followed request, or is shutting down: asked again `after`, at most
+    /// [`RETRIES`] times in a row; then the folder fails.
+    fn lost(&mut self, after: Duration) -> Option<Duration> {
+        self.followed = None;
+        if self.retries >= RETRIES {
+            self.state = Folder::Failed(tr("Could not index"));
+            return None;
+        }
+        self.retries += 1;
+        Some(after)
     }
 
     /// The opening's ask failed: asked again while the opening recovers a lost request, at most
@@ -236,13 +249,7 @@ impl Here {
         });
         let Some(request) = found.flatten() else {
             // The daemon restarted, or forgot it.
-            self.followed = None;
-            if self.retries >= RETRIES {
-                self.state = Folder::Failed(tr("Could not index"));
-                return (None, false);
-            }
-            self.retries += 1;
-            return (Some(Duration::ZERO), false);
+            return (self.lost(Duration::ZERO), false);
         };
         self.retries = 0;
         let run = &request.run;
@@ -272,7 +279,10 @@ impl Here {
                     words = format!("{words} · {error}");
                 }
                 self.state = Folder::Failed(words);
-                (None, false)
+                // Cancelled as the daemon shut down, maybe: read on, and asked again once it
+                // restarted.
+                let cancelled = request.error.as_deref() == Some("cancelled");
+                (cancelled.then_some(POLL), false)
             }
         }
     }

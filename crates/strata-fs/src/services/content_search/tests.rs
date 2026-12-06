@@ -288,7 +288,7 @@ fn folders_index_by_request_with_progress_and_searches_keep_to_a_folder() {
 }
 
 #[test]
-fn an_older_daemon_lists_no_requests_and_an_odd_answer_fails() {
+fn an_older_daemon_lists_no_requests_and_odd_answers_fail_unless_shutting_down() {
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("media-index.sock");
     let served = daemon(
@@ -300,6 +300,10 @@ fn an_older_daemon_lists_no_requests_and_an_odd_answer_fails() {
                     "total_files": 0, "total_bytes": 0, "done_files": 0, "done_bytes": 0}]}}),
             // What a daemon that waits for the folder to be indexed answers.
             json!({"protocol_version": 1, "ok": true, "state": "idle", "indexed": 2}),
+            json!({"protocol_version": 1, "ok": false,
+                "error": {"code": "shutting_down", "message": "media-index is stopping"}}),
+            json!({"protocol_version": 1, "ok": false,
+                "error": {"code": "invalid_request", "message": "a symlink loop"}}),
         ],
     );
     let index = ContentIndex::at(&socket);
@@ -324,6 +328,12 @@ fn an_older_daemon_lists_no_requests_and_an_odd_answer_fails() {
     assert!(matches!(
         index.request_index(vault, 0, None),
         Err(ContentError::Failed(detail)) if detail.contains("unexpected reply")
+    ));
+    // Shutting down is no failure: the client asks again later. Any other refusal fails.
+    assert_eq!(index.request_index(vault, 0, None), Ok(Asked::ShuttingDown));
+    assert!(matches!(
+        index.request_index(vault, 0, None),
+        Err(ContentError::Failed(detail)) if detail.contains("symlink loop")
     ));
     served.join().expect("the daemon");
 }

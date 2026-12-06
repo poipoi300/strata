@@ -208,6 +208,8 @@ pub enum Asked {
     Consent(Consent),
     /// The request indexing the folder, made now or already there.
     Request(Requested),
+    /// The daemon is shutting down: nothing started, and it is asked again once it is back.
+    ShuttingDown,
 }
 
 /// What the daemon would index, and why it asks the user first.
@@ -310,7 +312,7 @@ impl ContentIndex {
     }
 
     /// Asks the daemon to index `folder` in the background, answering at once with the request,
-    /// new or joined, that [`ContentStatus::requests`] follows. With more than `above_bytes` to
+    /// new or joined, that [`ContentStatus::requests`] follows, or that it is shutting down. With more than `above_bytes` to
     /// index, a home folder, the root or a network share, the daemon first asks for consent,
     /// unless `confirmed` names the folders it resolves `folder` to; it walks the folder to tell,
     /// so it can take a while. The daemon keeps `folder` as one of its own folders.
@@ -329,8 +331,11 @@ impl ContentIndex {
             confirm: Confirm { above_bytes },
             confirmed_roots,
         };
-        let reply: IndexReply = self.ask(&request, REQUEST_TIMEOUT)?;
-        reply.into_asked()
+        let reply = self.exchange(&request, REQUEST_TIMEOUT)?;
+        if refused(&reply, "shutting_down") {
+            return Ok(Asked::ShuttingDown);
+        }
+        decode::<IndexReply>(&reply)?.into_asked()
     }
 
     /// Pauses indexing between files.
@@ -352,12 +357,7 @@ impl ContentIndex {
             root: wire_path(folder)?,
         };
         let reply = self.exchange(&request, CONTROL_TIMEOUT)?;
-        let refused = serde_json::from_str::<Envelope>(&reply)
-            .ok()
-            .filter(|envelope| !envelope.ok)
-            .and_then(|envelope| envelope.error)
-            .is_some_and(|error| error.code == "busy");
-        if refused {
+        if refused(&reply, "busy") {
             return Ok(Removed::Busy);
         }
         let _: serde::de::IgnoredAny = decode(&reply)?;
@@ -397,6 +397,15 @@ impl ContentIndex {
         }
         Ok(reply)
     }
+}
+
+/// Whether the daemon refused a request with the error `code`.
+fn refused(reply: &str, code: &str) -> bool {
+    serde_json::from_str::<Envelope>(reply)
+        .ok()
+        .filter(|envelope| !envelope.ok)
+        .and_then(|envelope| envelope.error)
+        .is_some_and(|error| error.code == code)
 }
 
 /// A reply line as `T`, or the daemon's error.
