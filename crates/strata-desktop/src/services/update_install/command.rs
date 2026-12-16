@@ -2,13 +2,54 @@
 
 use std::{
     io::{self, Read},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
 use super::{InstallCancel, InstallStop};
 
 const MAX_OUTPUT: usize = 64 * 1024;
+const BUSY_RETRY: Duration = Duration::from_secs(2);
+
+/// Spawns `command`, retrying for up to `retry_for` while Linux reports it busy (ETXTBSY).
+///
+/// A thread that forks while another holds a freshly written executable open for writing passes
+/// that descriptor to the child until it execs, and Linux refuses to run the file until then.
+/// `keep_trying` is checked before and after each retry sleep; returning false gives up with the
+/// busy error.
+fn spawn_when_not_busy(
+    command: &mut Command,
+    retry_for: Duration,
+    mut keep_trying: impl FnMut() -> bool,
+) -> io::Result<Child> {
+    let deadline = Instant::now() + retry_for;
+    loop {
+        match command.spawn() {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(error);
+                };
+                if remaining.is_zero() || !keep_trying() {
+                    return Err(error);
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                if !keep_trying() {
+                    return Err(error);
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+/// [`Command::output`] that waits out a briefly busy executable, like [`spawn_when_not_busy`].
+pub(super) fn output(command: &mut Command) -> io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn_when_not_busy(command, BUSY_RETRY, || true)?.wait_with_output()
+}
 
 pub(super) fn run(
     command: &mut Command,
@@ -20,28 +61,22 @@ pub(super) fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let spawn_deadline = Instant::now() + Duration::from_secs(2);
-    let mut child = loop {
-        cancel.check()?;
-        match command.spawn() {
-            Ok(child) => break child,
-            // Concurrent fork/exec can briefly inherit another thread's writable descriptor.
-            Err(error)
-                if error.kind() == io::ErrorKind::ExecutableFileBusy
-                    && Instant::now() < spawn_deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => {
-                return Err(InstallStop::Failed(
-                    rust_i18n::t!(
-                        "Could not run “%{program}”: %{error}",
-                        program = command.get_program().to_string_lossy(),
-                        error = crate::services::io_error_detail(&error)
-                    )
-                    .into_owned(),
-                ));
-            }
+    let mut child = match spawn_when_not_busy(command, BUSY_RETRY, || !cancel.is_cancelled()) {
+        Ok(child) => child,
+        Err(error)
+            if error.kind() == io::ErrorKind::ExecutableFileBusy && cancel.is_cancelled() =>
+        {
+            return Err(InstallStop::Cancelled);
+        }
+        Err(error) => {
+            return Err(InstallStop::Failed(
+                rust_i18n::t!(
+                    "Could not run “%{program}”: %{error}",
+                    program = command.get_program().to_string_lossy(),
+                    error = crate::services::io_error_detail(&error)
+                )
+                .into_owned(),
+            ));
         }
     };
     let result = (|| {
