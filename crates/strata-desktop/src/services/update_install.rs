@@ -179,11 +179,11 @@ pub fn update_method() -> UpdateMethod {
 }
 
 fn update_method_for(executable: &Path, pacman: &Path, os_release: &Path) -> UpdateMethod {
-    let package_owned = match Command::new(pacman)
-        .args(["--query", "--owns", "--quiet", "--"])
-        .arg(executable)
-        .output()
-    {
+    let package_owned = match command::output(
+        Command::new(pacman)
+            .args(["--query", "--owns", "--quiet", "--"])
+            .arg(executable),
+    ) {
         Ok(output) => output.status.success(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
@@ -348,16 +348,14 @@ pub(super) fn omarchy_repository_version() -> Result<Version, String> {
 }
 
 fn omarchy_repository_server(pacman_conf: &Path) -> Result<String, String> {
-    let output = Command::new(pacman_conf)
-        .args(["--repo", "omarchy", "Server"])
-        .output()
+    let output = command::output(Command::new(pacman_conf).args(["--repo", "omarchy", "Server"]))
         .map_err(|error| {
-            rust_i18n::t!(
-                "could not read the Omarchy repository configuration: %{error}",
-                error = crate::services::io_error_detail(&error)
-            )
-            .into_owned()
-        })?;
+        rust_i18n::t!(
+            "could not read the Omarchy repository configuration: %{error}",
+            error = crate::services::io_error_detail(&error)
+        )
+        .into_owned()
+    })?;
     if !output.status.success() {
         return Err(crate::i18n::tr("Omarchy repository is not configured"));
     }
@@ -431,23 +429,21 @@ fn repository_description_field<'a>(description: &'a str, field: &str) -> Option
 }
 
 fn package_repository_version_for(pacman: &Path, package: &str) -> Result<Version, String> {
-    let output = Command::new(pacman)
-        .args([
-            "--sync",
-            "--print",
-            "--print-format",
-            "%n %v",
-            "--",
-            package,
-        ])
-        .output()
-        .map_err(|error| {
-            rust_i18n::t!(
-                "could not query the package repository: %{error}",
-                error = crate::services::io_error_detail(&error)
-            )
-            .into_owned()
-        })?;
+    let output = command::output(Command::new(pacman).args([
+        "--sync",
+        "--print",
+        "--print-format",
+        "%n %v",
+        "--",
+        package,
+    ]))
+    .map_err(|error| {
+        rust_i18n::t!(
+            "could not query the package repository: %{error}",
+            error = crate::services::io_error_detail(&error)
+        )
+        .into_owned()
+    })?;
     if !output.status.success() {
         return Err(crate::i18n::tr(
             "package is not available in the configured repositories",

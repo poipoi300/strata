@@ -13,9 +13,10 @@ use std::{
 use super::{
     APPLICATION_ICON, DESKTOP_ENTRY, InstallCancel, InstallRequest, InstallStop, UpdateMethod,
     aur_repository_version_from_response, desktop_entry_with_exec, download_to_file_bounded,
-    is_old_instance, package_repository_version_for, parse_package_version,
-    refresh_desktop_metadata, repository_database_version, restore_rollback, retire_old_instances,
-    stage_rollback, update_method_for, verified_download_url, verify_staged_binary,
+    is_old_instance, omarchy_repository_server, package_repository_version_for,
+    parse_package_version, refresh_desktop_metadata, repository_database_version, restore_rollback,
+    retire_old_instances, stage_rollback, update_method_for, verified_download_url,
+    verify_staged_binary,
 };
 
 const PACKAGED_ENTRY: &str =
@@ -24,6 +25,28 @@ const PACKAGED_ENTRY: &str =
 fn write_exec(path: &Path, body: &str) {
     fs::write(path, body).expect("ok");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("ok");
+}
+
+/// Holds a freshly written script open for writing, as a sibling thread's fork does, so running it
+/// fails with ETXTBSY until the returned writer is dropped.
+pub(super) fn write_busy_exec(path: &Path, body: &str) -> fs::File {
+    let mut writer = fs::File::create(path).expect("ok");
+    writer.write_all(body.as_bytes()).expect("ok");
+    writer
+        .set_permissions(fs::Permissions::from_mode(0o755))
+        .expect("ok");
+    let error = std::process::Command::new(path)
+        .spawn()
+        .expect_err("a script open for writing must not run");
+    assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
+    writer
+}
+
+pub(super) fn release_after(writer: fs::File, delay: Duration) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        drop(writer);
+    })
 }
 
 fn serve_http(headers: &str, body: Vec<u8>) -> String {
@@ -182,6 +205,47 @@ fn old_instance_retirement_versions_and_methods() {
 }
 
 #[test]
+fn package_queries_wait_for_a_briefly_busy_executable() {
+    let root = tempfile::tempdir().expect("ok");
+    let busy = Duration::from_millis(80);
+    let (pacman, os_release) = (root.path().join("pacman"), root.path().join("os-release"));
+    fs::write(&os_release, "ID=arch\n").expect("ok");
+
+    let release = release_after(
+        write_busy_exec(&pacman, "#!/bin/sh\nprintf '%s\\n' 'strata 0.8.1-1'\n"),
+        busy,
+    );
+    assert_eq!(
+        package_repository_version_for(&pacman, "strata")
+            .expect("ok")
+            .to_string(),
+        "0.8.1"
+    );
+    release.join().expect("ok");
+
+    let release = release_after(write_busy_exec(&pacman, "#!/bin/sh\nexit 1\n"), busy);
+    assert_eq!(
+        update_method_for(Path::new("/home/u/.local/bin/strata"), &pacman, &os_release),
+        UpdateMethod::InPlace
+    );
+    release.join().expect("ok");
+
+    let pacman_conf = root.path().join("pacman-conf");
+    let release = release_after(
+        write_busy_exec(
+            &pacman_conf,
+            "#!/bin/sh\nprintf '%s\\n' 'https://pkgs.omarchy.org/x86_64'\n",
+        ),
+        busy,
+    );
+    assert_eq!(
+        omarchy_repository_server(&pacman_conf).expect("ok"),
+        "https://pkgs.omarchy.org/x86_64"
+    );
+    release.join().expect("ok");
+}
+
+#[test]
 fn desktop_entry_launch_metadata_url_validation_rollback_and_bounds() {
     for (path, enc) in [
         ("/opt/my apps/strata", "\"/opt/my apps/strata\""),
@@ -203,7 +267,14 @@ fn desktop_entry_launch_metadata_url_validation_rollback_and_bounds() {
     let exe = dir.path().join("strata ' \" `$\\");
     write_exec(
         &exe,
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${0%/*}/arguments\"\n",
+        "#!/bin/sh\nif [ \"$#\" -gt 0 ]; then printf '%s\\n' \"$@\" > \"${0%/*}/arguments\"; fi\n",
+    );
+    // Confirm any sibling test's forked write fd has closed before GLib spawns via gio-launch-desktop.
+    assert!(
+        super::command::output(&mut std::process::Command::new(&exe))
+            .expect("ok")
+            .status
+            .success()
     );
     let kf = glib::KeyFile::new();
     kf.load_from_data(
