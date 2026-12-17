@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-    cell::RefCell,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::AtomicBool,
         mpsc::{self, Sender},
     },
@@ -33,17 +32,107 @@ use crate::{
     thumbnails::{self, Made},
 };
 
-thread_local! {
-    static FRAME_GATE: RefCell<Option<mpsc::Receiver<()>>> = const { RefCell::new(None) };
-    static SB_SENDERS: RefCell<Vec<Sender<StoryboardEvent>>> = const { RefCell::new(Vec::new()) };
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct GateState {
+    label: &'static str,
+    max_opens: usize,
+    opens: usize,
+    first_size: Option<(i32, i32)>,
+    released: bool,
+    waiters: Vec<Sender<()>>,
+}
+
+struct FrameGate {
+    state: Mutex<GateState>,
+}
+
+impl FrameGate {
+    fn new(label: &'static str, max_opens: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GateState {
+                label,
+                max_opens,
+                opens: 0,
+                first_size: None,
+                released: false,
+                waiters: Vec::new(),
+            }),
+        })
+    }
+
+    fn release(&self) {
+        let waiters = {
+            let mut state = lock(&self.state);
+            state.released = true;
+            std::mem::take(&mut state.waiters)
+        };
+        for tx in waiters {
+            let _ = tx.send(());
+        }
+    }
+
+    fn open(&self, header: Header, size: (i32, i32)) -> Result<Session, String> {
+        let mut state = lock(&self.state);
+        assert!(
+            state.opens < state.max_opens,
+            "gated decoder opened {} times for '{}', expected at most {} \
+             (header {}x{}, size {}x{}, audio={}, start_tick={})",
+            state.opens + 1,
+            state.label,
+            state.max_opens,
+            header.width,
+            header.height,
+            size.0,
+            size.1,
+            header.audio,
+            header.start_tick,
+        );
+        if state.opens > 0 {
+            assert!(
+                state.released && state.first_size.is_some_and(|first| first != size),
+                "unexpected non-resize reopen #{} for '{}' \
+                 (released={}, first_size={:?}, size={:?}, header {}x{}, start_tick={})",
+                state.opens + 1,
+                state.label,
+                state.released,
+                state.first_size,
+                size,
+                header.width,
+                header.height,
+                header.start_tick,
+            );
+        }
+        let (tx, rx) = mpsc::channel();
+        // `gated_stream` only acquires a worker slot and spawns a thread; transient busy
+        // errors return before mutating `state` so `Stream`'s retry does not consume `max_opens`.
+        let session = fixtures::gated_stream(header, rx)?;
+        state.opens += 1;
+        state.first_size.get_or_insert(size);
+        if state.released {
+            let _ = tx.send(());
+        } else {
+            state.waiters.push(tx);
+        }
+        Ok(session)
+    }
+}
+
+static FRAME_GATE: Mutex<Option<Arc<FrameGate>>> = Mutex::new(None);
+static SB_SENDERS: Mutex<Vec<Sender<StoryboardEvent>>> = Mutex::new(Vec::new());
+
+fn disarm_gate() {
+    *lock(&FRAME_GATE) = None;
 }
 
 struct PosterHooks(Vec<PathBuf>);
 impl PosterHooks {
     fn new() -> Self {
         clear_storyboard_cache();
-        FRAME_GATE.with_borrow_mut(|s| *s = None);
-        SB_SENDERS.with_borrow_mut(Vec::clear);
+        disarm_gate();
+        lock(&SB_SENDERS).clear();
         START_DECODER.set(None);
         START_STORYBOARD.set(None);
         Self(Vec::new())
@@ -53,8 +142,8 @@ impl Drop for PosterHooks {
     fn drop(&mut self) {
         START_DECODER.set(None);
         START_STORYBOARD.set(None);
-        FRAME_GATE.with_borrow_mut(|s| *s = None);
-        SB_SENDERS.with_borrow_mut(Vec::clear);
+        disarm_gate();
+        lock(&SB_SENDERS).clear();
         clear_storyboard_cache();
         for p in &self.0 {
             forget_position(p);
@@ -62,37 +151,55 @@ impl Drop for PosterHooks {
     }
 }
 
-fn gated(w: u32, h: u32, audio: bool, t: u32) -> Result<Session, String> {
-    fixtures::gated_stream(
+fn gated(media: &SandboxedMedia, header: Header) -> Result<Session, String> {
+    let size = (media.size.width, media.size.height);
+    let gate = lock(&FRAME_GATE).clone().unwrap_or_else(|| {
+        panic!(
+            "gated decoder opened without an armed frame gate \
+             (header {}x{}, size {}x{}, audio={}, start_tick={})",
+            header.width, header.height, size.0, size.1, header.audio, header.start_tick,
+        )
+    });
+    gate.open(header, size)
+}
+fn gated_video(media: SandboxedMedia, t: u32) -> Result<Session, String> {
+    gated(
+        &media,
         Header {
-            width: w,
-            height: h,
-            audio,
+            width: 64,
+            height: 36,
+            audio: false,
             duration_us: 10_000_000,
             start_tick: t,
             raw_video: false,
         },
-        FRAME_GATE.with_borrow_mut(Option::take).unwrap(),
     )
 }
-fn gated_video(_: SandboxedMedia, t: u32) -> Result<Session, String> {
-    gated(64, 36, false, t)
-}
-fn gated_audio(_: SandboxedMedia, t: u32) -> Result<Session, String> {
-    gated(0, 0, true, t)
+fn gated_audio(media: SandboxedMedia, t: u32) -> Result<Session, String> {
+    gated(
+        &media,
+        Header {
+            width: 0,
+            height: 0,
+            audio: true,
+            duration_us: 10_000_000,
+            start_tick: t,
+            raw_video: false,
+        },
+    )
 }
 fn fast_video(_: SandboxedMedia, t: u32) -> Result<Session, String> {
     make_stream(64, 36, false, 10_000_000, t)
 }
 fn mock_sb(_: SandboxedMedia, _: u32) -> Option<MockStoryboard> {
     let (tx, rx) = mpsc::channel();
-    SB_SENDERS.with_borrow_mut(|s| s.push(tx));
+    lock(&SB_SENDERS).push(tx);
     Some(MockStoryboard::new(rx, Arc::new(AtomicBool::new(false))))
 }
-fn arm_gate() -> Sender<()> {
-    let (tx, rx) = mpsc::channel();
-    FRAME_GATE.with_borrow_mut(|s| *s = Some(rx));
-    tx
+fn arm_gate(label: &'static str, max_opens: usize) -> Arc<FrameGate> {
+    let gate = FrameGate::new(label, max_opens);
+    *lock(&FRAME_GATE) = Some(Arc::clone(&gate));
+    gate
 }
 fn wait_thumb(h: &mut Offscreen, name: &str) -> rune::Pixels {
     let find = |h: &Offscreen| {
@@ -141,7 +248,8 @@ hosted_test!(
         );
 
         // 1. Gated video shows cached browser thumbnail as stand-in; frame 1 replaces it.
-        let release = arm_gate();
+        // Allow up to 2 opens: the initial stream and a post-first-frame `DecodeSize` resize.
+        let gate = arm_gate("alpha.mp4 stand-in", 2);
         START_DECODER.set(Some(gated_video));
         START_STORYBOARD.set(Some(mock_sb));
         select(&mut h, &Location::local(&alpha));
@@ -170,13 +278,13 @@ hosted_test!(
             (thumb.signature(), (16, 9))
         );
 
-        release.send(()).unwrap();
+        gate.release();
         wait_media(&mut h, |s| s.has_frame() && !s.stand_in_shown(), "frame 1");
         assert!(media_state(&h).unwrap().poster().is_none() && !has_element_key(&h, &sk));
 
         // 2. Storyboard cell 6 preferred on 7.5s resume; 0s falls back to browser thumbnail.
-        assert!(h.run_until(PATIENCE, |_| SB_SENDERS.with_borrow(|s| !s.is_empty())));
-        let tx = SB_SENDERS.with_borrow_mut(|s| s.remove(0));
+        assert!(h.run_until(PATIENCE, |_| !lock(&SB_SENDERS).is_empty()));
+        let tx = lock(&SB_SENDERS).remove(0);
         let sheet = preview_storyboard::Sheet {
             width: 128,
             height: 72,
@@ -207,13 +315,25 @@ hosted_test!(
             .unwrap();
         assert_eq!(ci, 6);
 
-        for (req, pos_us, exp_sig, exp_px) in [
-            (1, 7_500_000, csig, Some(222u8)),
-            (2, 0, thumb.signature(), None),
+        for (req, pos_us, label, exp_sig, exp_px) in [
+            (
+                1,
+                7_500_000,
+                "alpha.mp4 resume poster (7.5s)",
+                csig,
+                Some(222u8),
+            ),
+            (
+                2,
+                0,
+                "alpha.mp4 fallback poster (0s)",
+                thumb.signature(),
+                None,
+            ),
         ] {
             space(&mut h);
             remember_position(alpha.clone(), pos_us);
-            let _g = arm_gate();
+            let _ = arm_gate(label, 1);
             START_DECODER.set(Some(gated_video));
             space(&mut h);
             answer_media(&mut h, &p, req, "alpha.mp4", "video/mp4", false);
@@ -247,7 +367,7 @@ hosted_test!(
             ),
         ] {
             space(&mut h);
-            let _g = arm_gate();
+            let _ = arm_gate(name, 1);
             START_DECODER.set(Some(dec));
             select(&mut h, &Location::local(dir.path().join(name)));
             focus_view(&mut h);
@@ -257,6 +377,7 @@ hosted_test!(
             assert!(media_state(&h).and_then(MediaState::poster).is_none());
         }
 
+        disarm_gate();
         for (i, dec, content) in [
             (5, fast_video as fn(_, _) -> _, PreviewContent::Media),
             (
