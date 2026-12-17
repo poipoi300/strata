@@ -47,6 +47,8 @@ pub enum ContentMode {
     Exact,
     /// Exact words fused with semantic similarity: slower, so asked after typing pauses.
     Hybrid,
+    /// Similarity to indexed content without the file-name lookup.
+    Semantic,
 }
 
 impl ContentMode {
@@ -54,13 +56,14 @@ impl ContentMode {
         match self {
             Self::Exact => "fts",
             Self::Hybrid => "hybrid",
+            Self::Semantic => "semantic",
         }
     }
 
     fn timeout(self) -> Duration {
         match self {
             Self::Exact => EXACT_TIMEOUT,
-            Self::Hybrid => HYBRID_TIMEOUT,
+            Self::Hybrid | Self::Semantic => HYBRID_TIMEOUT,
         }
     }
 }

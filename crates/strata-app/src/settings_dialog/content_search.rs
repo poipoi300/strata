@@ -75,7 +75,7 @@ pub(super) fn row(ctx: PageCtx<'_>) -> Option<El> {
         RowSpec::new(
             "content-search",
             "Search file contents",
-            "Let global search switch to searching inside files indexed by media-index.",
+            "Search inside files indexed by media-index from global search or the Columns filter.",
         )
         .note(Some(note)),
         shell::preferences(app).content_search,

@@ -28,7 +28,7 @@ use crate::{
 
 mod act;
 mod contents;
-mod indexing;
+pub(crate) mod indexing;
 mod jump;
 pub(crate) mod menu;
 mod roots;

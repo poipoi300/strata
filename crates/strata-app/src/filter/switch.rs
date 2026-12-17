@@ -20,6 +20,11 @@ pub(super) fn follow(app: &mut App, tx: &mut Tx) {
     let Some(place) = Where::shown(app).filter(|place| *place != open.place) else {
         return;
     };
+    if super::contents::active(app) {
+        let polled = app.filter.state.close();
+        route(app, polled, tx);
+        return;
+    }
     let field = app.filter.state.field_focused();
     let carried = take(app, open.place, open.depth);
     let in_place = app.filter.state.shows() == Shows::InPlace;

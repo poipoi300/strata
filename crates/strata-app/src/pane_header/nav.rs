@@ -150,6 +150,7 @@ fn column_controls(app: &App, depth: usize) -> Vec<String> {
     {
         keys.push(strata_components::columns::keys::close(&col_key));
     }
+    keys.extend(filter::content_controls(app, depth));
     keys
 }
 

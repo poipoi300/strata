@@ -114,6 +114,21 @@ pub struct SearchItem {
 }
 
 impl SearchItem {
+    /// Builds a result for a file from an external content index if it still exists.
+    pub fn indexed_file(path: PathBuf, root: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let link = std::fs::symlink_metadata(&path).ok()?;
+        let (kind, file) = if link.is_symlink() {
+            (EntryKind::FileSymbolicLink, std::fs::metadata(&path).ok()?)
+        } else {
+            (EntryKind::File, link)
+        };
+        file.is_file().then(|| {
+            Self::with_metadata(path, root, false, kind, MetadataValue::Known(file.mode()))
+        })
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(path: PathBuf, is_directory: bool) -> Self {
         Self::new(
