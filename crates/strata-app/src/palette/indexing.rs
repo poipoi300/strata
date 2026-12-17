@@ -27,6 +27,9 @@ use strata_kit::icons::IconName;
 
 use crate::App;
 
+#[cfg(test)]
+mod tests;
+
 /// More than this left to index waits until the user agrees (decimal, as sizes show).
 pub(super) const LARGE: u64 = 30_000_000_000;
 /// How often the followed request is read.
@@ -35,8 +38,14 @@ const POLL: Duration = Duration::from_millis(500);
 const WAITING: Duration = Duration::from_secs(2);
 /// How often the folder's results are searched again while it indexes.
 const REFRESH: Duration = Duration::from_secs(2);
-/// How many times in a row an opening asks again for a request the daemon lost.
+/// How many times in a row an opening asks again for a followed request the daemon lost.
 const RETRIES: u8 = 3;
+/// How long an opening waits for a restarting daemon to answer an ask.
+const RECOVER: Duration = Duration::from_secs(10);
+/// First pause before asking a restarting daemon again, doubling up to [`BACKOFF_MAX`].
+const BACKOFF: Duration = Duration::from_millis(250);
+/// Longest pause between asks while waiting for a restarting daemon.
+const BACKOFF_MAX: Duration = Duration::from_secs(2);
 
 /// The folder's heading.
 pub(super) const HERE: &str = ":here";
@@ -83,11 +92,41 @@ pub(super) struct Here {
     row_confirmed: bool,
     /// The request followed, once the daemon named one.
     followed: Option<Followed>,
-    /// How many times in a row the opening asked again for a request the daemon lost.
+    /// How many times in a row the opening asked again for a followed request the daemon lost.
     retries: u8,
+    /// Active time-bounded backoff while waiting for a restarting daemon to answer an ask.
+    recovery: Option<Recovery>,
     /// Nothing was left to index when the opening's ask made its request: the folder shows
     /// indexed until the request finds files after all.
     quiet: bool,
+}
+
+/// Time-bounded backoff while waiting for a restarting daemon to answer an ask.
+struct Recovery {
+    /// When the opening gives up waiting for the daemon to come back.
+    deadline: Instant,
+    /// Pause before the next ask, doubling up to [`BACKOFF_MAX`].
+    backoff: Duration,
+}
+
+impl Recovery {
+    fn start(now: Instant) -> Self {
+        Self {
+            deadline: now + RECOVER,
+            backoff: BACKOFF,
+        }
+    }
+
+    /// How long to wait before the next ask, or `None` once the window has elapsed.
+    fn next(&mut self, now: Instant) -> Option<Duration> {
+        let remaining = self.deadline.checked_duration_since(now)?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let wait = self.backoff.min(remaining);
+        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+        Some(wait)
+    }
 }
 
 /// A request the daemon named, followed by its id.
@@ -178,12 +217,18 @@ impl Here {
 
     /// The daemon answered the opening's ask, which `confirmed` the folders named: when to call
     /// it next.
-    fn asked(&mut self, asked: Asked, confirmed: Option<&[PathBuf]>) -> Option<Duration> {
+    fn asked(
+        &mut self,
+        asked: Asked,
+        confirmed: Option<&[PathBuf]>,
+        now: Instant,
+    ) -> Option<Duration> {
         self.ask = false;
         match asked {
             Asked::Consent(consent) => {
                 // The daemon answered: whatever broke off before is over.
                 self.retries = 0;
+                self.recovery = None;
                 self.roots = Some(consent.roots.clone());
                 let roots = set(&consent.roots);
                 let these = confirmed.is_some_and(|confirmed| set(confirmed) == roots);
@@ -208,6 +253,9 @@ impl Here {
                 Some(WAITING)
             }
             Asked::Request(request) => {
+                // The daemon answered so restart recovery is over; `retries` clears in `read`
+                // once `status` confirms the followed request survived.
+                self.recovery = None;
                 self.roots = Some(request.roots.clone());
                 // A request joined may have found more than the estimate.
                 self.quiet = !request.joined && request.pending_files == Some(0);
@@ -225,20 +273,40 @@ impl Here {
                 });
                 Some(Duration::ZERO)
             }
-            Asked::ShuttingDown | Asked::Interrupted => self.lost(POLL),
+            Asked::ShuttingDown | Asked::Interrupted => self.recover(now, || tr("Could not index")),
         }
     }
 
-    /// The daemon lost the followed request, is shutting down, or broke off an ask: asked again
-    /// `after`, at most [`RETRIES`] times in a row; then the folder fails.
-    fn lost(&mut self, after: Duration) -> Option<Duration> {
-        (self.followed, self.ask) = (None, true);
+    /// Waits for a restarting daemon until the recovery window elapses, backing off between asks
+    /// while keeping `"Checking what to index…"` on the heading; once the window elapses, fails
+    /// the folder with `message`.
+    fn recover(&mut self, now: Instant, message: impl FnOnce() -> String) -> Option<Duration> {
+        self.followed = None;
+        let recovery = self.recovery.get_or_insert_with(|| Recovery::start(now));
+        if let Some(wait) = recovery.next(now) {
+            self.ask = true;
+            self.state = Folder::Checking;
+            return Some(wait);
+        }
+        self.recovery = None;
+        self.ask = false;
+        self.state = Folder::Failed(message());
+        None
+    }
+
+    /// The daemon lost the followed request: asked again at once, at most [`RETRIES`] times in a
+    /// row; then the folder fails.
+    fn lost(&mut self) -> Option<Duration> {
+        self.followed = None;
         if self.retries >= RETRIES {
+            self.recovery = None;
+            self.ask = false;
             self.state = Folder::Failed(tr("Could not index"));
             return None;
         }
+        self.ask = true;
         self.retries += 1;
-        Some(after)
+        Some(Duration::ZERO)
     }
 
     /// A `status` read while the folder waits for the user. A request for the folders the row
@@ -269,17 +337,20 @@ impl Here {
         }
     }
 
-    /// The opening's ask failed. The daemon not running while the opening recovers a lost
-    /// request is asked again, at most [`RETRIES`] times in a row: it may be restarting. An
-    /// answer it refused, or one Strata can't read, fails the folder.
-    fn not_asked(&mut self, error: &ContentError) -> Option<Duration> {
-        let restarting = matches!(error, ContentError::Offline(_)) && self.retries > 0;
-        if !restarting || self.retries >= RETRIES {
-            self.state = Folder::Failed(failure(error));
-            return None;
+    /// The opening's ask failed. The daemon not running while the opening recovers from a
+    /// shutdown, a cut-off ask, or a lost followed request is waited on with backoff until the
+    /// recovery window elapses. An absent daemon on a fresh ask, a refusal, or an unreadable
+    /// reply fails the folder at once.
+    fn not_asked(&mut self, error: &ContentError, now: Instant) -> Option<Duration> {
+        let restarting = matches!(error, ContentError::Offline(_))
+            && (self.recovery.is_some() || self.retries > 0);
+        if restarting {
+            return self.recover(now, || failure(error));
         }
-        self.retries += 1;
-        Some(POLL)
+        self.recovery = None;
+        self.ask = false;
+        self.state = Folder::Failed(failure(error));
+        None
     }
 
     /// A `status` read: the followed request as it stands. When to call the daemon next, and
@@ -299,7 +370,7 @@ impl Here {
         });
         let Some(request) = found.flatten() else {
             // The daemon restarted, or forgot it.
-            return (self.lost(Duration::ZERO), false);
+            return (self.lost(), false);
         };
         self.retries = 0;
         let run = &request.run;
@@ -376,6 +447,7 @@ pub(super) fn open(app: &mut App) {
         state: state.unwrap_or(Folder::Checking),
         followed: None,
         retries: 0,
+        recovery: None,
         quiet: false,
     });
     indexing.due = Some(Instant::now());
@@ -458,8 +530,10 @@ fn landed(app: &mut App, token: u64, answer: Answer, tx: &mut Tx) -> bool {
     let searched = here.folder().to_path_buf();
     let now = Instant::now();
     let (next, refresh) = match answer {
-        Answer::Asked(Ok(asked), confirmed) => (here.asked(asked, confirmed.as_deref()), false),
-        Answer::Asked(Err(error), _) => (here.not_asked(&error), false),
+        Answer::Asked(Ok(asked), confirmed) => {
+            (here.asked(asked, confirmed.as_deref(), now), false)
+        }
+        Answer::Asked(Err(error), _) => (here.not_asked(&error, now), false),
         Answer::Read(Ok(status)) => here.read(&status, now),
         // The request goes on as far as anyone knows.
         Answer::Read(Err(_)) => (Some(here.every()), false),

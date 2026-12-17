@@ -676,6 +676,9 @@ struct Daemon {
     /// Asks to index left to refuse as the daemon shuts down; after the last, it is back,
     /// restarted.
     shutting_down: u32,
+    /// Socket path to unlink synchronously as the last `shutting_down` or cut-off ask stops the
+    /// daemon, so the next ask is guaranteed to find it offline.
+    unlink_on_stop: Option<std::path::PathBuf>,
     /// Asks to index left to refuse with an error.
     refusing: u32,
     /// An alias each ask to index finds naming the other of two folders.
@@ -932,6 +935,7 @@ impl Spec {
             stale_answered: false,
             crashy: false,
             shutting_down: 0,
+            unlink_on_stop: None,
             refusing: 0,
             moving: None,
             ticking: None,
@@ -976,12 +980,23 @@ impl Spec {
             .map(canonical)
             .collect();
         let asking = matches!(request["cmd"].as_str(), Some("estimate" | "index_folders"));
-        let dropped = asking
-            && self.with(|daemon| {
-                let dropped = daemon.dropped > 0;
-                daemon.dropped = daemon.dropped.saturating_sub(1);
-                dropped
-            });
+        let (dropped, unlink) = if asking {
+            self.with(|daemon| {
+                if daemon.dropped == 0 {
+                    return (false, None);
+                }
+                daemon.dropped -= 1;
+                let unlink = (daemon.dropped == 0)
+                    .then(|| daemon.unlink_on_stop.take())
+                    .flatten();
+                (true, unlink)
+            })
+        } else {
+            (false, None)
+        };
+        if let Some(socket) = unlink {
+            let _ = std::fs::remove_file(socket);
+        }
         if dropped {
             return serde_json::Value::Null;
         }
@@ -1035,16 +1050,22 @@ impl Spec {
         if wait && confirming {
             return refused("invalid_request", "confirm asks for wait false");
         }
-        let shutting = self.with(|daemon| {
+        let (shutting, unlink) = self.with(|daemon| {
             if daemon.shutting_down == 0 {
-                return false;
+                return (false, None);
             }
             daemon.shutting_down -= 1;
-            if daemon.shutting_down == 0 {
+            let unlink = if daemon.shutting_down == 0 {
                 daemon.restart();
-            }
-            true
+                daemon.unlink_on_stop.take()
+            } else {
+                None
+            };
+            (true, unlink)
         });
+        if let Some(socket) = unlink {
+            let _ = std::fs::remove_file(socket);
+        }
         if shutting {
             return refused("shutting_down", "media-index is stopping");
         }
@@ -1892,12 +1913,33 @@ fn a_folder_asked_while_the_daemon_shuts_down_is_indexed_once_it_is_back() {
         "a_folder_asked_while_the_daemon_shuts_down_is_indexed_once_it_is_back",
         |mut h| {
             let _folder = ready(&mut h);
-            // The daemon refuses the first ask as it shuts down, then is back, restarted.
+            // The daemon refuses the first ask as it shuts down, stays offline for 3 s, then
+            // comes back on the same socket.
             let spec = Spec::new();
-            spec.with(|d| d.shutting_down = 1);
-            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            let (daemon, sockets) = serving(&mut h, &spec, nothing);
+            let socket = socket_in(&sockets);
+            spec.with(|d| {
+                d.shutting_down = 1;
+                d.unlink_on_stop = Some(socket.clone());
+            });
+            let checking = tr("Checking what to index…");
             let fell = std::cell::Cell::new(false);
             open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |_| !socket.exists()));
+            assert_eq!(asks(&daemon).len(), 1);
+            drop(daemon);
+
+            assert!(h.run_until(PATIENCE, |h| heading(h, &checking, None)));
+            assert!(
+                !h.run_until(std::time::Duration::from_secs(3), |h| {
+                    fell.set(fell.get() || failed(h));
+                    !heading(h, &checking, None)
+                }),
+                "left checking heading while offline: {:?}",
+                folder_state(&h)
+            );
+
+            let daemon = spec.serve(&socket, nothing);
             assert!(h.run_until(PATIENCE, |h| {
                 fell.set(fell.get() || failed(h));
                 jobs(&spec) == [(1, "running")]
@@ -1908,8 +1950,52 @@ fn a_folder_asked_while_the_daemon_shuts_down_is_indexed_once_it_is_back() {
                 fell.set(fell.get() || failed(h));
                 folder_state(h) == Some(State::Indexed)
             }));
-            assert_eq!(asks(&daemon).len(), 2);
+            assert_eq!(asks(&daemon).len(), 1);
             assert!(!fell.get());
+        },
+    );
+}
+
+#[test]
+fn a_restarting_daemon_that_stays_offline_past_the_window_fails() {
+    hosted_in(
+        MODULE,
+        "columns",
+        "a_restarting_daemon_that_stays_offline_past_the_window_fails",
+        |mut h| {
+            let _folder = ready(&mut h);
+            let spec = Spec::new();
+            let (daemon, sockets) = serving(&mut h, &spec, nothing);
+            let socket = socket_in(&sockets);
+            spec.with(|d| {
+                d.shutting_down = 1;
+                d.unlink_on_stop = Some(socket.clone());
+            });
+            let checking = tr("Checking what to index…");
+            let offline = tr("media-index is not running.");
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |_| !socket.exists()));
+            assert_eq!(asks(&daemon).len(), 1);
+            drop(daemon);
+
+            assert!(h.run_until(PATIENCE, |h| heading(h, &checking, None)));
+            assert!(
+                !h.run_until(std::time::Duration::from_secs(2), |h| {
+                    !heading(h, &checking, None)
+                }),
+                "gave up too early: {:?}",
+                folder_state(&h)
+            );
+            assert!(
+                h.run_until(PATIENCE, |h| heading(h, &offline, None)),
+                "{:?}",
+                folder_state(&h)
+            );
+
+            // Once failed, rebinding the daemon does not trigger another ask.
+            let fresh = spec.serve(&socket, nothing);
+            assert!(!h.run_until(POLLS * 2, |_| !asks(&fresh).is_empty()));
+            assert!(jobs(&spec).is_empty());
         },
     );
 }
@@ -3170,13 +3256,33 @@ fn a_first_ask_cut_off_is_asked_again_and_the_folder_indexes() {
         "a_first_ask_cut_off_is_asked_again_and_the_folder_indexes",
         |mut h| {
             let _folder = ready(&mut h);
-            // The daemon stops while it estimates the first ask, closing its connection, and is
-            // back at once.
+            // The daemon stops while it estimates the first ask, closing its connection, stays
+            // offline for 3 s, then comes back on the same socket.
             let spec = Spec::new();
-            spec.with(|d| d.dropped = 1);
-            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+            let (daemon, sockets) = serving(&mut h, &spec, nothing);
+            let socket = socket_in(&sockets);
+            spec.with(|d| {
+                d.dropped = 1;
+                d.unlink_on_stop = Some(socket.clone());
+            });
+            let checking = tr("Checking what to index…");
             let fell = std::cell::Cell::new(false);
             open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |_| !socket.exists()));
+            assert_eq!(asks(&daemon).len(), 1);
+            drop(daemon);
+
+            assert!(h.run_until(PATIENCE, |h| heading(h, &checking, None)));
+            assert!(
+                !h.run_until(std::time::Duration::from_secs(3), |h| {
+                    fell.set(fell.get() || failed(h));
+                    !heading(h, &checking, None)
+                }),
+                "left checking heading while offline: {:?}",
+                folder_state(&h)
+            );
+
+            let daemon = spec.serve(&socket, nothing);
             assert!(
                 h.run_until(PATIENCE, |h| {
                     fell.set(fell.get() || failed(h));
@@ -3190,7 +3296,7 @@ fn a_first_ask_cut_off_is_asked_again_and_the_folder_indexes() {
                 fell.set(fell.get() || failed(h));
                 folder_state(h) == Some(State::Indexed)
             }));
-            assert_eq!(asks(&daemon).len(), 2);
+            assert_eq!(asks(&daemon).len(), 1);
             assert!(!fell.get());
         },
     );
