@@ -38,6 +38,7 @@ const MODULE: &str = "transfer::tests::preparing";
 struct SlowDisk {
     _quirks: FsQuirks,
     release: Option<mpsc::Sender<()>>,
+    holding: Arc<AtomicBool>,
     answered: Arc<AtomicBool>,
     source: PathBuf,
     disk: PathBuf,
@@ -58,6 +59,8 @@ impl SlowDisk {
             std::fs::write(disk.join("notes.txt"), b"existing").expect("existing");
         }
         let (release, held) = mpsc::channel();
+        let holding = Arc::new(AtomicBool::new(false));
+        let entered = holding.clone();
         let answered = Arc::new(AtomicBool::new(false));
         let flag = answered.clone();
         let quirks = FsQuirks::install(
@@ -68,6 +71,7 @@ impl SlowDisk {
                     "notes.txt",
                     0,
                     Box::new(move || {
+                        entered.store(true, Ordering::SeqCst);
                         let _ = held.recv();
                         flag.store(true, Ordering::SeqCst);
                     }),
@@ -78,6 +82,7 @@ impl SlowDisk {
         Self {
             _quirks: quirks,
             release: Some(release),
+            holding,
             answered,
             source,
             disk,
@@ -89,14 +94,24 @@ impl SlowDisk {
         host.runtime()
             .update(move |app, _| begin_transfer(app, dst, vec![src], moving));
     }
+    fn wait_holding(&self, host: &mut Offscreen) {
+        wait_glib_until(host, "slow disk probe never reached stat", |_| {
+            self.holding.load(Ordering::SeqCst)
+        });
+    }
     fn release(&mut self) {
         if let Some(tx) = self.release.take() {
             let _ = tx.send(());
         }
     }
-    fn wait_answered(&self, host: &mut Offscreen) {
-        assert!(host.run_until(PATIENCE, |_| self.answered.load(Ordering::SeqCst)));
-        while host.turn() {}
+    fn release_cancelled(&mut self, host: &mut Offscreen, cancel: gio::Cancellable) {
+        // The result handler owns the canceled task until it consumes the worker's reply.
+        let pending = cancel.downgrade();
+        drop(cancel);
+        self.release();
+        wait_glib_until(host, "cancelled probe result was never consumed", |_| {
+            pending.upgrade().is_none()
+        });
     }
     fn untouched(&self) -> bool {
         !self.disk.join("notes.txt").exists() && self.source.exists()
@@ -110,6 +125,17 @@ impl Drop for SlowDisk {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+fn wait_glib_until(host: &mut Offscreen, what: &str, mut done: impl FnMut(&Offscreen) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done(host) {
+        assert!(Instant::now() < deadline, "{what}");
+        if !host.turn_virtual_zero() {
+            host.wait_glib(Duration::from_millis(5));
+        }
+    }
+    while host.turn_virtual_zero() {}
 }
 
 fn assert_revealed(host: &Offscreen, op_id: OpId, moving: bool) {
@@ -140,6 +166,7 @@ fn run_preparing(mut host: Offscreen) {
         let mut disk = SlowDisk::new(false);
         disk.paste(&mut host, moving);
         host.step_virtual(0.0);
+        disk.wait_holding(&mut host);
         assert_eq!(host.app().transfer.preparing.len(), 1);
         let op_id = host.app().transfer.preparing[0].op_id;
         let cancel = host.app().transfer.preparing[0].cancellable.clone();
@@ -160,41 +187,45 @@ fn run_preparing(mut host: Offscreen) {
             send_key(&mut host, KeyEvent::from(Key::Escape));
             host.step_virtual(0.0);
             assert!(cancel.is_cancelled() && !dialog_open(host.app()));
-            disk.release();
-            disk.wait_answered(&mut host);
+            disk.release_cancelled(&mut host, cancel);
             assert!(disk.untouched());
         } else {
             click_key(&mut host, &format!("dock-card-{op_id}-cancel"));
             assert!(cancel.is_cancelled() && host.app().transfer.preparing.is_empty());
             disk.paste(&mut host, false);
-            assert!(host.run_until(PATIENCE, |_| disk.transferred(false)));
-            disk.release();
-            disk.wait_answered(&mut host);
+            wait_glib_until(&mut host, "retry copy never transferred", |_| {
+                disk.transferred(false)
+            });
+            disk.release_cancelled(&mut host, cancel);
         }
-        assert!(host.run_until(PATIENCE, |h| !shell::tabs::is_busy(
-            h.app(),
-            shell::tabs::shown_tab(h.app())
-        ) && !dialog_open(h.app())));
-        while host.turn() {}
+        wait_glib_until(&mut host, "tab stayed busy after transfer", |h| {
+            !shell::tabs::is_busy(h.app(), shell::tabs::shown_tab(h.app())) && !dialog_open(h.app())
+        });
     }
 
     // 2. Conflict & destination error dismiss preparing UI before opening prompt/error dialog.
     let mut disk = SlowDisk::new(true);
     disk.paste(&mut host, true);
     host.step_virtual(0.0);
+    disk.wait_holding(&mut host);
     let op_id = host.app().transfer.preparing[0].op_id;
     host.step_virtual(0.4);
     assert_revealed(&host, op_id, true);
     disk.release();
-    assert!(host.run_until(PATIENCE, |h| conflict_dialog::is_open(h.app())));
-    while host.turn() {}
+    wait_glib_until(&mut host, "conflict dialog never opened", |h| {
+        conflict_dialog::is_open(h.app())
+    });
     assert!(
         dock_op(&host, op_id).is_none()
             && !dialog_open(host.app())
             && host.app().transfer.preparing.is_empty()
     );
     send_key(&mut host, KeyEvent::from(Key::Escape));
-    while host.turn() {}
+    host.settle_all();
+    host.step_virtual(0.0);
+    wait_glib_until(&mut host, "conflict dialog never closed", |h| {
+        !conflict_dialog::is_open(h.app())
+    });
 
     let err_dir = tempfile::tempdir().expect("err");
     let err_src = err_dir.path().join("notes.txt");
@@ -211,14 +242,19 @@ fn run_preparing(mut host: Offscreen) {
     });
     host.step_virtual(0.0);
     let err_op = host.app().transfer.preparing.first().map(|t| t.op_id);
-    assert!(host.run_until(PATIENCE, |h| error_dialog::shown_details(h.app()).is_some()));
-    while host.turn() {}
+    wait_glib_until(&mut host, "error dialog never opened", |h| {
+        error_dialog::shown_details(h.app()).is_some()
+    });
     assert!(
         err_op.is_none_or(|id| dock_op(&host, id).is_none())
             && host.app().transfer.preparing.is_empty()
     );
     send_key(&mut host, KeyEvent::from(Key::Escape));
-    while host.turn() {}
+    host.settle_all();
+    host.step_virtual(0.0);
+    wait_glib_until(&mut host, "error dialog never closed", |h| {
+        error_dialog::shown_details(h.app()).is_none()
+    });
 
     // 3. Parked-tab cancel from another tab, and closing tab while preparing cancels probe.
     for close_tab in [false, true] {
@@ -234,6 +270,7 @@ fn run_preparing(mut host: Offscreen) {
         host.step_virtual(0.0);
         disk.paste(&mut host, close_tab);
         host.step_virtual(0.0);
+        disk.wait_holding(&mut host);
         let op_id = host.app().transfer.preparing[0].op_id;
         let cancel = host.app().transfer.preparing[0].cancellable.clone();
         host.step_virtual(0.4);
@@ -261,8 +298,7 @@ fn run_preparing(mut host: Offscreen) {
                 && !dialog_open(host.app())
                 && host.app().transfer.preparing.is_empty()
         );
-        disk.release();
-        disk.wait_answered(&mut host);
+        disk.release_cancelled(&mut host, cancel);
         assert!(disk.untouched());
     }
 
@@ -273,16 +309,13 @@ fn run_preparing(mut host: Offscreen) {
     let mut disk = SlowDisk::new(false);
     disk.paste(&mut host, false);
     host.step_virtual(0.0);
+    disk.wait_holding(&mut host);
     let op_id = host.app().transfer.preparing[0].op_id;
     host.step_virtual(0.4);
     disk.release();
-    let deadline = Instant::now() + PATIENCE;
-    while host.app().browser().last_started_operation() == before {
-        assert!(Instant::now() < deadline, "handoff timeout");
-        host.turn_virtual_zero();
-        host.wait_glib(Duration::from_millis(5));
-    }
-    while host.turn_virtual_zero() {}
+    wait_glib_until(&mut host, "handoff timeout", |h| {
+        h.app().browser().last_started_operation() != before
+    });
     let op = dock_op(&host, op_id).expect("reused");
     assert!(op.revealed() && op.shown.count.as_deref() == Some("0/1"));
     let req = last_op(&host);

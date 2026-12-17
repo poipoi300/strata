@@ -93,7 +93,7 @@ fn scrolling_page(tree: &Value, key: &str) -> Option<[f32; 4]> {
     view::all(page, &|n| n["key"] == key).first()?;
     node_bounds(tree, "settings-page")
 }
-fn reveal_and_center(host: &mut Offscreen, key: &str) -> (f32, f32) {
+pub(super) fn reveal_and_center(host: &mut Offscreen, key: &str) -> (f32, f32) {
     assert!(host.run_until(PATIENCE, |h| is_mounted(h, key)), "{key}");
     for _ in 0..24 {
         let tree = host.tree();

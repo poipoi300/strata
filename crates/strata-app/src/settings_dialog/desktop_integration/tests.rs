@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     host::offscreen::Offscreen,
-    settings_dialog::tests::{click, has_state, press, type_text},
+    settings_dialog::tests::{click, has_state, press, reveal_and_center, type_text},
     test_support::{PATIENCE, hosted, view},
 };
 
@@ -35,6 +35,16 @@ fn run(name: &str, f: impl FnOnce(Offscreen)) {
 
 fn wait(h: &mut Offscreen, f: impl Fn(&Offscreen) -> bool) {
     assert!(h.run_until(PATIENCE, f));
+}
+
+fn wait_portal(h: &mut Offscreen, what: &str, done: impl Fn(&Offscreen) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done(h) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        if !h.turn_virtual_zero() {
+            h.wait_glib(Duration::from_millis(5));
+        }
+    }
 }
 
 fn find<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
@@ -81,6 +91,7 @@ struct Mock {
     portal_next: Arc<Mutex<Option<PortalCheckResult>>>,
     portal_apply: Arc<Mutex<Result<bool, String>>>,
     portal_calls: Arc<Mutex<Vec<bool>>>,
+    portal_checks: Arc<AtomicUsize>,
     udiskie_status: Arc<Mutex<Result<UdiskieStatus, String>>>,
     udiskie_calls: Arc<Mutex<Vec<bool>>>,
     udiskie_checks: Arc<AtomicUsize>,
@@ -99,22 +110,27 @@ fn install_mock(h: &mut Offscreen, udiskie_restart: bool) -> Mock {
         portal_next: Arc::new(Mutex::new(None)),
         portal_apply: Arc::new(Mutex::new(Ok(false))),
         portal_calls: Arc::new(Mutex::new(Vec::new())),
+        portal_checks: Arc::new(AtomicUsize::new(0)),
         udiskie_status: Arc::new(Mutex::new(udiskie_st(false, false))),
         udiskie_calls: Arc::new(Mutex::new(Vec::new())),
         udiskie_checks: Arc::new(AtomicUsize::new(0)),
     };
-    let (ps, ps_apply, p_next, pa, pc, us, uc, uch) = (
+    let (ps, ps_apply, p_next, pa, pc, pch, us, uc, uch) = (
         Arc::clone(&m.portal_status),
         Arc::clone(&m.portal_status),
         Arc::clone(&m.portal_next),
         Arc::clone(&m.portal_apply),
         Arc::clone(&m.portal_calls),
+        Arc::clone(&m.portal_checks),
         Arc::clone(&m.udiskie_status),
         Arc::clone(&m.udiskie_calls),
         Arc::clone(&m.udiskie_checks),
     );
     h.app_mut().settings_dialog.desktop_integration.backend = Some(TestBackend {
-        portal_status: Arc::new(move || ps.lock().unwrap().clone()),
+        portal_status: Arc::new(move || {
+            pch.fetch_add(1, Ordering::AcqRel);
+            ps.lock().unwrap().clone()
+        }),
         portal_apply: Arc::new(move |enable| {
             pc.lock().unwrap().push(enable);
             let res = pa.lock().unwrap().clone();
@@ -141,15 +157,46 @@ fn open_ready(h: &mut Offscreen) {
     click(h, "header-settings");
     wait(h, |h| {
         let d = &h.app().settings_dialog.desktop_integration;
-        d.portal.known && d.udiskie.known
+        d.portal.known && !d.portal.busy() && d.udiskie.known && !d.udiskie.busy()
     });
 }
 
-fn apply_portal_btn(h: &mut Offscreen, btn: &str, configured: bool) {
-    click(h, btn);
-    wait(h, |h| {
+fn trigger_portal_btn(h: &mut Offscreen, mock: &Mock, btn: &str) -> usize {
+    let (x, y) = reveal_and_center(h, btn);
+    wait_portal(h, btn, |h| {
+        !h.app().settings_dialog.desktop_integration.portal.busy()
+            && has(h, btn)
+            && !disabled(h, btn)
+    });
+    let before = mock.portal_calls.lock().unwrap().len();
+    // Only explicit clock steps should trigger a poll that can disable the button mid-click.
+    h.runtime().pointer_move(x, y);
+    h.runtime().pointer_down(x, y);
+    h.step_virtual(0.0);
+    h.runtime().pointer_up(x, y);
+    h.step_virtual(0.0);
+    before
+}
+
+fn apply_portal_btn(h: &mut Offscreen, mock: &Mock, btn: &str, configured: bool) {
+    let before = trigger_portal_btn(h, mock, btn);
+    wait_portal(h, btn, |h| {
         let p = &h.app().settings_dialog.desktop_integration.portal;
-        !p.busy() && p.status.is_some_and(|(ch, _)| ch.configured == configured)
+        mock.portal_calls.lock().unwrap().len() > before
+            && !p.busy()
+            && p.status.is_some_and(|(ch, _)| ch.configured == configured)
+    });
+}
+
+fn poll_portal(h: &mut Offscreen, mock: &Mock) {
+    wait_portal(h, "the previous portal update", |h| {
+        !h.app().settings_dialog.desktop_integration.portal.busy()
+    });
+    let before = mock.portal_checks.load(Ordering::Acquire);
+    h.step_virtual(super::POLL_INTERVAL_SECS + 0.1);
+    wait_portal(h, "a new portal status result", |h| {
+        mock.portal_checks.load(Ordering::Acquire) > before
+            && !h.app().settings_dialog.desktop_integration.portal.busy()
     });
 }
 
@@ -194,7 +241,7 @@ fn portal_indicators_actions_errors_and_restart_notices() {
 
             // Partial setup shows both Complete and Restore; full setup with reload warning shows RestartNotice.
             mock.queue_portal(portal_pair(true, Some(false)), false);
-            apply_portal_btn(&mut host, "settings-desktop-complete", true);
+            apply_portal_btn(&mut host, &mock, "settings-desktop-complete", true);
             assert_eq!(*mock.portal_calls.lock().unwrap(), vec![true]);
             assert_eq!(
                 label(&host, "settings-desktop-indicator-shortcuts"),
@@ -205,7 +252,7 @@ fn portal_indicators_actions_errors_and_restart_notices() {
             );
 
             mock.queue_portal(portal_pair(true, Some(true)), true);
-            apply_portal_btn(&mut host, "settings-desktop-complete", true);
+            apply_portal_btn(&mut host, &mock, "settings-desktop-complete", true);
             let warning = tr(PORTAL_RESTART_WARNING);
             assert!(!has(&host, "settings-desktop-complete"));
             let p = &host.app().settings_dialog.desktop_integration.portal;
@@ -219,51 +266,42 @@ fn portal_indicators_actions_errors_and_restart_notices() {
             assert!(!p.has_error());
 
             // RestartNotice persists across status polls; clean restore clears it.
-            host.runtime().frame(2.1);
-            wait(&mut host, |h| {
-                !h.app().settings_dialog.desktop_integration.portal.busy()
-            });
+            poll_portal(&mut host, &mock);
             assert_eq!(label(&host, "settings-desktop-message"), warning);
             mock.queue_portal(portal_pair(false, None), false);
-            apply_portal_btn(&mut host, "settings-desktop-restore", false);
+            apply_portal_btn(&mut host, &mock, "settings-desktop-restore", false);
             assert!(!has(&host, "settings-desktop-message"));
 
             // Apply error persists across polls; transient status error disables button and recovers.
             mock.queue_portal(portal_pair(true, Some(true)), false);
-            apply_portal_btn(&mut host, "settings-desktop-complete", true);
+            apply_portal_btn(&mut host, &mock, "settings-desktop-complete", true);
             *mock.portal_apply.lock().unwrap() = Err("permission denied".into());
-            click(&mut host, "settings-desktop-restore");
-            wait(&mut host, |h| {
+            let before_err = trigger_portal_btn(&mut host, &mock, "settings-desktop-restore");
+            wait_portal(&mut host, "the portal apply error", |h| {
                 let p = &h.app().settings_dialog.desktop_integration.portal;
-                !p.busy()
+                mock.portal_calls.lock().unwrap().len() > before_err
+                    && !p.busy()
                     && p.message.as_ref().is_some_and(|m| {
                         m.kind == MessageKind::ApplyError && m.text == "permission denied"
                     })
             });
-            host.runtime().frame(2.1);
-            wait(&mut host, |h| {
-                !h.app().settings_dialog.desktop_integration.portal.busy()
-            });
+            poll_portal(&mut host, &mock);
             assert_eq!(
                 label(&host, "settings-desktop-message"),
                 "permission denied"
             );
 
             *mock.portal_status.lock().unwrap() = Err("xdg missing".into());
-            host.runtime().frame(2.1);
-            wait(&mut host, |h| {
-                !h.app().settings_dialog.desktop_integration.portal.known
-            });
+            poll_portal(&mut host, &mock);
+            assert!(!host.app().settings_dialog.desktop_integration.portal.known);
             assert!(
                 !has(&host, "settings-desktop-indicator-dialogs")
                     && disabled(&host, "settings-desktop-complete")
             );
 
             *mock.portal_status.lock().unwrap() = portal_pair(false, None);
-            host.runtime().frame(2.1);
-            wait(&mut host, |h| {
-                h.app().settings_dialog.desktop_integration.portal.known
-            });
+            poll_portal(&mut host, &mock);
+            assert!(host.app().settings_dialog.desktop_integration.portal.known);
             assert!(
                 has(&host, "settings-desktop-indicator-dialogs")
                     && !has(&host, "settings-desktop-message")

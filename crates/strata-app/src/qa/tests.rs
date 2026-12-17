@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     pin::pin,
     task::{Context, Poll, Waker},
+    time::{Duration, Instant},
 };
 
 use rune::Mods;
@@ -18,7 +19,7 @@ use crate::{
     host::offscreen::Offscreen,
     shell,
     startup::{self, UiThread},
-    test_support::{fixture, hosted, in_own_process},
+    test_support::{PATIENCE, fixture, fixture_in, hosted, in_own_process},
 };
 
 mod floating;
@@ -77,6 +78,27 @@ fn launched(b: &Rune) -> tempfile::TempDir {
     b.open(folder.path());
     now(b.ready()).unwrap();
     folder
+}
+
+fn wait_monitor(b: &Rune, depth: usize) {
+    let browser = b.browser();
+    let deadline = Instant::now() + PATIENCE;
+    while !(browser.column_has_monitor(depth)
+        && browser
+            .column_snapshot(depth)
+            .is_some_and(|column| !column.loading && column.error.is_none()))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "column {depth} did not finish listing with its monitor active"
+        );
+        if !b.idle_turn() {
+            b.pause(Duration::from_millis(5));
+        }
+    }
+    if let Some(window) = b.window() {
+        now(b.settle(&window));
+    }
 }
 
 fn write_settings(body: &str) {
@@ -231,7 +253,8 @@ fn parts_rename_field_replaced_scrollbar_dialogs_and_other_window() {
 }
 
 fn test_features_and_windows(b: Rune) {
-    let folder = fixture();
+    // Keeping the breadcrumbs short makes the columns strip the horizontal scrollbar.
+    let folder = fixture_in(&crate::launch::home_directory());
     let root = folder.path();
     let depth = ["a", "b", "c", "d", "e", "f", "g"];
     std::fs::create_dir_all(depth.iter().fold(root.to_path_buf(), |p, n| p.join(n))).unwrap();
@@ -239,6 +262,9 @@ fn test_features_and_windows(b: Rune) {
     std::fs::write(root.join("zō日本.txt"), "keep").unwrap();
     b.open(root);
     now(b.ready()).unwrap();
+    // Wait until the initial watch + monitor-gap probe settle on the unmodified folder so a
+    // late gap refresh or pre-monitor rename cannot emit a spurious `EntriesReplaced` later.
+    wait_monitor(&b, 0);
     let root_name = Location::local(root).display_name();
     let kept = Remembered::default();
 
@@ -250,8 +276,9 @@ fn test_features_and_windows(b: Rune) {
             json!({ "click": { "entry": "todo.txt", "part": "icon", "dir": root_name } }),
             json!({ "wait": { "selected": ["todo.txt"], "dir": root_name } }),
             json!({ "click": { "entry": "todo.txt" }, "button": 3 }),
-            json!({ "expect": { "description": { "target": { "menu_item": "Copy" }, "text": "Ctrl+C" } } }),
+            json!({ "wait": { "description": { "target": { "menu_item": "Copy" }, "text": "Ctrl+C" } } }),
             json!({ "key": "Escape" }),
+            json!({ "wait": { "menu_items": null } }),
             json!({ "select_with_keyboard": "zō日本.txt" }),
             json!({ "key": "F2" }),
             json!({ "wait": { "field": { "name": "Rename", "focused": true, "selection": [0, 4], "caret": 4 } } }),
@@ -259,7 +286,7 @@ fn test_features_and_windows(b: Rune) {
             json!({ "key": "End" }),
             json!({ "type": "é" }),
             json!({ "wait": { "field": { "of": "rename", "text": "zō日本.txté", "caret": 9 } } }),
-            json!({ "expect": { "editor_within_viewport": { "of": "rename" } } }),
+            json!({ "wait": { "editor_within_viewport": { "of": "rename" } } }),
             json!({ "key": "Return" }),
             json!({ "wait": { "entry": "zō日本.txté" } }),
         ],
@@ -307,9 +334,13 @@ fn test_features_and_windows(b: Rune) {
         &b,
         &kept,
         &[
-            json!({ "expect": { "not": { "inside": { "target": z, "of": strip, "axis": "x" } } } }),
+            json!({ "wait": { "all": [
+                { "present": z },
+                { "present": strip },
+                { "not": { "inside": { "target": z, "of": strip, "axis": "x" } } },
+            ] } }),
             json!({ "set_scrollbar": "horizontal", "value": 0 }),
-            json!({ "expect": { "inside": { "target": z, "of": strip, "axis": "x" } } }),
+            json!({ "wait": { "inside": { "target": z, "of": strip, "axis": "x" } } }),
             json!({ "activate": { "role": "button", "name": "Settings" } }),
             json!({ "wait": { "present": { "role": "dialog", "name": "Settings" } } }),
         ],
@@ -318,7 +349,14 @@ fn test_features_and_windows(b: Rune) {
         passes(&b, &kept, &json!({ "query": "state" }))["dialog"],
         json!("Settings")
     );
-    passes(&b, &kept, &json!({ "key": "Escape" }));
+    all_pass(
+        &b,
+        &kept,
+        &[
+            json!({ "key": "Escape" }),
+            json!({ "wait": { "not": { "dialog": true } } }),
+        ],
+    );
 
     let docs = root.join("documents");
     application::queue_first([Asked {
