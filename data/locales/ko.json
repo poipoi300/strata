@@ -1642,6 +1642,7 @@
   "Indexing %{progress}": "색인 중: %{progress}",
   "In %{folder}": "%{folder} 안",
   "Index %{files} (%{size}) in %{folder}": "%{folder}의 %{files}(%{size}) 색인",
+  "Index everything in %{folder}": "%{folder}의 모든 항목 색인",
   "A large folder: indexing may take a long time": "큰 폴더: 색인에 오랜 시간이 걸릴 수 있습니다",
   "Your whole home folder": "홈 폴더 전체",
   "The whole file system": "전체 파일 시스템",

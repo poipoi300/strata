@@ -1642,6 +1642,7 @@
   "Indexing %{progress}": "Индексирование: %{progress}",
   "In %{folder}": "В папке %{folder}",
   "Index %{files} (%{size}) in %{folder}": "Проиндексировать %{files} (%{size}) в папке %{folder}",
+  "Index everything in %{folder}": "Проиндексировать всё в папке %{folder}",
   "A large folder: indexing may take a long time": "Большая папка: индексирование может занять много времени",
   "Your whole home folder": "Вся ваша домашняя папка",
   "The whole file system": "Вся файловая система",

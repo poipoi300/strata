@@ -602,6 +602,32 @@ pub(super) fn progress(run: &IndexRun) -> String {
     .into_owned()
 }
 
+/// The consent row's label: names the folder when nothing is pending, otherwise counts what is.
+fn consent_label(files: u64, bytes: u64, folder: &str) -> String {
+    if files == 0 {
+        rust_i18n::t!("Index everything in %{folder}", folder = folder).into_owned()
+    } else {
+        rust_i18n::t!(
+            "Index %{files} (%{size}) in %{folder}",
+            files = count_u64("files", files),
+            size = file_size(bytes),
+            folder = folder
+        )
+        .into_owned()
+    }
+}
+
+/// The consent row's detail: the gravest reason, as the daemon lists them.
+fn consent_detail(why: &[Caution]) -> String {
+    match why.first() {
+        Some(Caution::Root) => tr("The whole file system"),
+        Some(Caution::Home) => tr("Your whole home folder"),
+        Some(Caution::Network) => tr("A network share: every file is read over the network"),
+        Some(Caution::Size) => tr("A large folder: indexing may take a long time"),
+        None => String::new(),
+    }
+}
+
 /// The rows that head the folder's results: its heading, and the action to agree to index it
 /// while it waits. `quiet` leaves the heading out once there is nothing to say (an empty query).
 pub(super) fn rows(app: &App, quiet: bool) -> Vec<PaletteItem> {
@@ -630,20 +656,8 @@ pub(super) fn rows(app: &App, quiet: bool) -> Vec<PaletteItem> {
     else {
         return vec![heading];
     };
-    let label = rust_i18n::t!(
-        "Index %{files} (%{size}) in %{folder}",
-        files = count_u64("files", *files),
-        size = file_size(*bytes),
-        folder = name
-    );
-    // The gravest reason, as the daemon lists them.
-    let detail = match why.first() {
-        Some(Caution::Root) => tr("The whole file system"),
-        Some(Caution::Home) => tr("Your whole home folder"),
-        Some(Caution::Network) => tr("A network share: every file is read over the network"),
-        Some(Caution::Size) => tr("A large folder: indexing may take a long time"),
-        None => String::new(),
-    };
+    let label = consent_label(*files, *bytes, &name);
+    let detail = consent_detail(why);
     let agree = PaletteItem::new(AGREE, label, detail)
         .kind(RowKind::Action)
         .icon(IconName::Play)

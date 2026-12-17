@@ -656,6 +656,8 @@ struct Daemon {
     everywhere: (u64, u64),
     /// The daemon user's home.
     home: Option<std::path::PathBuf>,
+    /// A folder the daemon treats as a network share.
+    network: Option<std::path::PathBuf>,
     /// The folders it indexes (`status.roots`).
     roots: Vec<String>,
     /// While set, asks to index wait.
@@ -842,6 +844,31 @@ impl Daemon {
             "instance": format!("instance-{}", self.instance)}})
     }
 
+    fn cautions(&self, roots: &[String], bytes: u64, above: u64) -> Vec<&'static str> {
+        let home = self
+            .home
+            .as_ref()
+            .map(|home| canonical(&home.to_string_lossy()));
+        let network = self
+            .network
+            .as_ref()
+            .map(|network| canonical(&network.to_string_lossy()));
+        let checks = [
+            ("root", roots.iter().any(|root| root == "/")),
+            ("home", home.is_some_and(|home| roots.contains(&home))),
+            (
+                "network",
+                network.is_some_and(|network| roots.contains(&network)),
+            ),
+            ("size", bytes > above),
+        ];
+        checks
+            .iter()
+            .filter(|check| check.1)
+            .map(|check| check.0)
+            .collect()
+    }
+
     /// An ask to index `roots`, resolved: the reply, and the request it names.
     fn ask(&mut self, roots: Vec<String>, request: &Request) -> (serde_json::Value, Option<u64>) {
         use serde_json::json;
@@ -878,21 +905,7 @@ impl Daemon {
                     .map(str::to_owned)
                     .collect::<std::collections::BTreeSet<_>>()
             });
-            let home = self
-                .home
-                .as_ref()
-                .map(|home| canonical(&home.to_string_lossy()));
-            // No network shares here.
-            let checks = [
-                ("root", roots.iter().any(|root| root == "/")),
-                ("home", home.is_some_and(|home| roots.contains(&home))),
-                ("size", bytes > above),
-            ];
-            let why: Vec<_> = checks
-                .iter()
-                .filter(|check| check.1)
-                .map(|check| check.0)
-                .collect();
+            let why = self.cautions(&roots, bytes, above);
             if confirmed != Some(wanted) && !why.is_empty() {
                 let reply = json!({"state": "needs_consent", "why": why, "roots": roots,
                     "pending_files": files, "pending_bytes": bytes});
@@ -925,6 +938,7 @@ impl Spec {
             left: std::collections::HashMap::new(),
             everywhere: (2, 900),
             home: None,
+            network: None,
             roots: Vec::new(),
             hold_asks: false,
             hold_reads: false,
@@ -1598,7 +1612,7 @@ fn ctrl_k_contents_indexes_its_folder_and_lists_the_folders_results_first() {
 
 #[test]
 fn a_large_folder_waits_until_the_user_agrees_once_a_session() {
-    use strata_core::i18n::file_size;
+    use strata_core::i18n::{count_u64, file_size};
 
     hosted_in(
         MODULE,
@@ -1618,8 +1632,22 @@ fn a_large_folder_waits_until_the_user_agrees_once_a_session() {
             assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_some()));
             assert_eq!(item(&h, ":here").map(|i| i.detail), Some(tr("Not indexed")));
             let agree = item(&h, ":index").unwrap();
+            let name = folder
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
             assert_eq!(agree.kind, RowKind::Action);
-            assert!(agree.label.contains(&file_size(large)));
+            assert_eq!(
+                agree.label,
+                rust_i18n::t!(
+                    "Index %{files} (%{size}) in %{folder}",
+                    files = count_u64("files", 2),
+                    size = file_size(large),
+                    folder = name
+                )
+            );
             assert_eq!(
                 agree.detail,
                 tr("A large folder: indexing may take a long time")
@@ -2835,6 +2863,8 @@ fn a_waiting_folder_shows_what_the_daemon_says_now() {
 
 #[test]
 fn a_home_reached_through_a_link_asks_first() {
+    use strata_core::i18n::{count_u64, file_size};
+
     hosted_in(
         MODULE,
         "columns",
@@ -2853,7 +2883,123 @@ fn a_home_reached_through_a_link_asks_first() {
             assert!(h.run_until(PATIENCE, |h| {
                 item(h, ":index").is_some_and(|agree| agree.detail == home)
             }));
+            let agree = item(&h, ":index").unwrap();
+            let name = folder
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(
+                agree.label,
+                rust_i18n::t!(
+                    "Index %{files} (%{size}) in %{folder}",
+                    files = count_u64("files", 2),
+                    size = file_size(900),
+                    folder = name
+                )
+            );
             assert!(jobs(&spec).is_empty());
+        },
+    );
+}
+
+#[test]
+fn zero_pending_consent_names_the_folder_across_scopes() {
+    use strata_components::search_palette::Phase;
+    use strata_core::i18n::{count_u64, file_size};
+
+    hosted_in(
+        MODULE,
+        "columns",
+        "zero_pending_consent_names_the_folder_across_scopes",
+        |mut h| {
+            let folder = ready(&mut h);
+            let home = crate::launch::home_directory();
+            let home_root = canonical(&home.to_string_lossy());
+            let nas = folder.path().join("nas");
+            std::fs::create_dir_all(&nas).unwrap();
+            let nas_root = canonical(&nas.to_string_lossy());
+
+            let spec = Spec::new();
+            spec.with(|d| {
+                d.home = Some(home.clone());
+                d.network = Some(nas.clone());
+                d.left.insert(home_root.clone(), (0, 0));
+                d.left.insert(nas_root.clone(), (0, 0));
+            });
+            let (daemon, _sockets) = serving(&mut h, &spec, nothing);
+
+            // 1. Home with 0 pending files uses folder wording, keeps the reason, and exposes it
+            // in the rendered accessibility tree; agreeing adopts the folder cleanly.
+            list(&mut h, &home);
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_some()));
+            assert_eq!(item(&h, ":here").map(|i| i.detail), Some(tr("Not indexed")));
+            let agree = item(&h, ":index").unwrap();
+            let expected_home = rust_i18n::t!("Index everything in %{folder}", folder = "home");
+            let home_reason = tr("Your whole home folder");
+            assert_eq!(agree.kind, RowKind::Action);
+            assert_eq!(agree.label, expected_home);
+            assert!(!agree.label.contains(&count_u64("files", 0)));
+            assert!(!agree.label.contains(&file_size(0)));
+            assert_eq!(agree.detail, home_reason);
+            let a11y_name = format!("{expected_home}, {home_reason}");
+            assert!(h.run_until(PATIENCE, |h| {
+                !view::all(&h.tree(), &|n| {
+                    n["role"] == "list-box-option" && view::text(n, "name") == a11y_name
+                })
+                .is_empty()
+            }));
+            assert!(jobs(&spec).is_empty());
+
+            press(&mut h, Key::Enter, Mods::default());
+            let empty_hint = tr("Type to search inside files indexed by media-index");
+            assert!(h.run_until(PATIENCE, |h| {
+                h.app().palette.state.is_open()
+                    && h.app().palette.state.phase() == Some(Phase::NoResults(empty_hint.clone()))
+                    && item(h, ":index").is_none()
+                    && folder_state(h) == Some(super::indexing::Folder::Indexed)
+                    && jobs(&spec) == [(1, "done")]
+                    && spec.with(|d| d.roots.contains(&home_root))
+            }));
+            assert_eq!(
+                asks(&daemon).last(),
+                Some(&ask_for(&home, Some(&home_root)))
+            );
+            close_k(&mut h);
+
+            // 2. Network share with 0 pending files uses folder wording and keeps the network reason.
+            list(&mut h, &nas);
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_some()));
+            let agree = item(&h, ":index").unwrap();
+            let net_reason = tr("A network share: every file is read over the network");
+            assert_eq!(
+                agree.label,
+                rust_i18n::t!("Index everything in %{folder}", folder = "nas")
+            );
+            assert_eq!(agree.detail, net_reason);
+            close_k(&mut h);
+
+            // 3. Network share with pending files exceeding LARGE keeps real counts/size and the
+            // gravest reason ("network" over "size").
+            let large = super::indexing::LARGE + 1;
+            spec.with(|d| d.left.insert(nas_root, (3, large)));
+            open_k(&mut h);
+            assert!(h.run_until(PATIENCE, |h| item(h, ":index").is_some()));
+            let agree = item(&h, ":index").unwrap();
+            assert_eq!(
+                agree.label,
+                rust_i18n::t!(
+                    "Index %{files} (%{size}) in %{folder}",
+                    files = count_u64("files", 3),
+                    size = file_size(large),
+                    folder = "nas"
+                )
+            );
+            assert_eq!(agree.detail, net_reason);
+            close_k(&mut h);
         },
     );
 }
