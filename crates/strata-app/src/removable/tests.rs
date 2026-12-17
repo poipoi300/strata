@@ -12,10 +12,11 @@ use std::{
 use strata_test_support::PrivateContext;
 
 use super::{
-    RemovableDestination, RemovableMountFacts, clear_removable_for_test,
-    offer_removable_destinations_for_test, removable_destination_root, removable_destinations,
-    removable_mount_is_eligible, send_to_device_identity, send_to_recent_folders,
-    sort_removable_destinations, watch_removable_destinations, without_ambiguous_destinations,
+    REMOVABLE, RemovableDestination, RemovableMountFacts, RemovableTestGuard,
+    clear_removable_for_test, offer_removable_destinations_for_test, removable_destination_root,
+    removable_destinations, removable_mount_is_eligible, send_to_device_identity,
+    send_to_recent_folders, sort_removable_destinations, start_removable_destinations,
+    watch_removable_destinations, without_ambiguous_destinations,
 };
 
 fn wait_until(ctx: &PrivateContext, cond: impl Fn() -> bool) -> bool {
@@ -185,4 +186,64 @@ fn check_cache_and_recent(ctx: &PrivateContext) {
             PathBuf::from("Backups")
         ]
     );
+}
+
+#[test]
+fn start_removable_destinations_runs_refresh_once_until_reset() {
+    let ctx = PrivateContext::new();
+    ctx.with_thread_default(|| {
+        clear_removable_for_test();
+        let _guard = RemovableTestGuard;
+        let temp = tempfile::tempdir().unwrap();
+        let (first, second) = (temp.path().join("first"), temp.path().join("second"));
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let generation = || REMOVABLE.with(|cache| cache.generation.get());
+        let ids = || {
+            removable_destinations()
+                .into_iter()
+                .map(|d| d.id)
+                .collect::<Vec<_>>()
+        };
+
+        REMOVABLE.with(|cache| {
+            cache
+                .offered_for_test
+                .replace(Some(vec![dest("volume:first", "First", first)]));
+        });
+        let before_first = generation();
+        start_removable_destinations();
+        assert!(REMOVABLE.with(|cache| cache.started.get()));
+        assert_eq!(generation(), before_first + 1);
+        assert!(wait_until(&ctx, || ids() == ["volume:first"]));
+        let generation_after_first = generation();
+
+        // Repeated starts after initialization must not run another refresh.
+        REMOVABLE.with(|cache| {
+            cache.offered_for_test.replace(Some(vec![dest(
+                "volume:second",
+                "Second",
+                second.clone(),
+            )]));
+        });
+        let _watch = watch_removable_destinations(|| {});
+        start_removable_destinations();
+        while ctx.iteration(false) {}
+        assert_eq!(generation(), generation_after_first);
+        assert_eq!(ids(), ["volume:first"]);
+
+        // Clearing test state resets the once-only guard so a fresh start runs again.
+        clear_removable_for_test();
+        REMOVABLE.with(|cache| {
+            cache
+                .offered_for_test
+                .replace(Some(vec![dest("volume:second", "Second", second)]));
+        });
+        let before_second = generation();
+        start_removable_destinations();
+        assert!(REMOVABLE.with(|cache| cache.started.get()));
+        assert_eq!(generation(), before_second + 1);
+        assert!(wait_until(&ctx, || ids() == ["volume:second"]));
+    })
+    .unwrap();
 }
