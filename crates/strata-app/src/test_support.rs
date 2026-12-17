@@ -186,7 +186,11 @@ fn write_tree(folder: &Path, files: &[&str]) {
 }
 
 pub(crate) fn fixture() -> tempfile::TempDir {
-    let folder = tempfile::tempdir().expect("folder");
+    fixture_in(&tempfile::env::temp_dir())
+}
+
+pub(crate) fn fixture_in(directory: &Path) -> tempfile::TempDir {
+    let folder = tempfile::tempdir_in(directory).expect("folder");
     std::fs::create_dir(folder.path().join("archive")).expect("folder");
     write_tree(
         folder.path(),

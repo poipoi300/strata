@@ -4,12 +4,14 @@ use std::{
     cell::Cell,
     fs,
     os::unix::fs::{PermissionsExt, symlink},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use strata_test_support::PrivateContext;
+
+use crate::test_support::PATIENCE;
 
 use super::{
     REMOVABLE, RemovableDestination, RemovableMountFacts, RemovableTestGuard,
@@ -29,6 +31,19 @@ fn wait_until(ctx: &PrivateContext, cond: impl Fn() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(5));
     }
     true
+}
+
+fn wait_for_cache(ctx: &PrivateContext, pending: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    let timer = glib::timeout_source_new(PATIENCE, None, glib::Priority::DEFAULT, || {
+        glib::ControlFlow::Break
+    });
+    timer.attach(Some(ctx));
+    while !ready() && Instant::now() < deadline {
+        ctx.iteration(true);
+    }
+    timer.destroy();
+    assert!(ready(), "timed out waiting for {pending}");
 }
 
 fn dest(id: &str, name: &str, root: PathBuf) -> RemovableDestination {
@@ -130,18 +145,26 @@ fn check_cache_and_recent(ctx: &PrivateContext) {
     let hits = Rc::new(Cell::new(0usize));
     let seen = Rc::clone(&hits);
     let _watch = watch_removable_destinations(move || seen.set(seen.get() + 1));
-    let _guard = offer_removable_destinations_for_test(vec![
+    let offered = vec![
         dest("volume:z", "zeta", wz),
         dest("volume:a", "Alpha", wa.clone()),
         dest("volume:ro", "RO", ro.clone()),
         dest("volume:dup", "C1", d1),
         dest("volume:dup", "C2", d2),
-    ]);
-    assert!(wait_until(ctx, || removable_destinations()
-        .iter()
-        .map(|d| d.id.as_str())
-        .collect::<Vec<_>>()
-        == ["volume:a", "volume:z"]));
+    ];
+    let offered_count = offered.len();
+    let _guard = offer_removable_destinations_for_test(offered);
+    wait_for_cache(ctx, "all offered mount probes", || {
+        super::probe_unanswered_roots();
+        REMOVABLE.with(|cache| cache.writable.borrow().len() == offered_count)
+    });
+    assert_eq!(
+        removable_destinations()
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
+        ["volume:a", "volume:z"]
+    );
     assert!(
         hits.get() >= 1 && removable_destination_root("volume:a").as_deref() == Some(wa.as_path())
     );
@@ -150,9 +173,12 @@ fn check_cache_and_recent(ctx: &PrivateContext) {
             && removable_destination_root("volume:dup").is_none()
     );
     let _ = fs::set_permissions(&ro, fs::Permissions::from_mode(0o755));
+    check_recent_folder_cache(ctx, temp.path(), &hits);
+}
 
+fn check_recent_folder_cache(ctx: &PrivateContext, folder: &Path, hits: &Cell<usize>) {
     // Recent folders stay within mount, reject escape symlinks/traversal/files, dedup aliases, cap at 3.
-    let (drive, outside) = (p("usb"), p("outside"));
+    let (drive, outside) = (folder.join("usb"), folder.join("outside"));
     for d in ["Photos", "Docs", "Backups", "Extra"] {
         fs::create_dir_all(drive.join(d)).unwrap();
     }
@@ -177,7 +203,10 @@ fn check_cache_and_recent(ctx: &PrivateContext) {
     .collect();
     let before = hits.get();
     assert!(send_to_recent_folders(&usb, remembered.clone()).is_empty());
-    assert!(wait_until(ctx, || hits.get() > before));
+    wait_for_cache(ctx, "the USB device's recent-folder probe", || {
+        REMOVABLE.with(|cache| cache.recent_folders.borrow().contains_key(&usb.id))
+    });
+    assert!(hits.get() > before);
     assert_eq!(
         send_to_recent_folders(&usb, remembered),
         [
