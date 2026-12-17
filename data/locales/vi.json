@@ -1642,6 +1642,7 @@
   "Indexing %{progress}": "Đang lập chỉ mục: %{progress}",
   "In %{folder}": "Trong %{folder}",
   "Index %{files} (%{size}) in %{folder}": "Lập chỉ mục %{files} (%{size}) trong %{folder}",
+  "Index everything in %{folder}": "Lập chỉ mục mọi thứ trong %{folder}",
   "A large folder: indexing may take a long time": "Thư mục lớn: việc lập chỉ mục có thể mất nhiều thời gian",
   "Your whole home folder": "Toàn bộ thư mục cá nhân của bạn",
   "The whole file system": "Toàn bộ hệ thống tệp",

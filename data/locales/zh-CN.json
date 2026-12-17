@@ -1642,6 +1642,7 @@
   "Indexing %{progress}": "正在索引：%{progress}",
   "In %{folder}": "%{folder} 中",
   "Index %{files} (%{size}) in %{folder}": "索引 %{folder} 中的 %{files}（%{size}）",
+  "Index everything in %{folder}": "索引 %{folder} 中的所有内容",
   "A large folder: indexing may take a long time": "大型文件夹：索引可能需要很长时间",
   "Your whole home folder": "整个主文件夹",
   "The whole file system": "整个文件系统",

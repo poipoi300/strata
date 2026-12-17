@@ -1642,6 +1642,7 @@
   "Indexing %{progress}": "Indexando: %{progress}",
   "In %{folder}": "Em %{folder}",
   "Index %{files} (%{size}) in %{folder}": "Indexar %{files} (%{size}) em %{folder}",
+  "Index everything in %{folder}": "Indexar tudo em %{folder}",
   "A large folder: indexing may take a long time": "Pasta grande: a indexação pode demorar bastante",
   "Your whole home folder": "Toda a sua pasta pessoal",
   "The whole file system": "Todo o sistema de arquivos",

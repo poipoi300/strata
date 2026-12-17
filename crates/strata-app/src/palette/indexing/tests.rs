@@ -6,13 +6,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use strata_core::i18n::tr;
+use strata_core::i18n::{count_u64, file_size, tr};
 use strata_fs::services::content_search::{
     Asked, Caution, Consent, ContentError, ContentStatus, IndexRequest, IndexRun, RequestState,
     Requested,
 };
 
-use super::{BACKOFF, BACKOFF_MAX, Folder, Here, RECOVER, RETRIES, failure};
+use super::{
+    BACKOFF, BACKOFF_MAX, Folder, Here, RECOVER, RETRIES, consent_detail, consent_label, failure,
+    folder_name,
+};
 
 fn here_in(name: &str, state: Folder) -> Here {
     Here {
@@ -364,4 +367,59 @@ fn lost_followed_request_recovers_if_offline_while_crashy_daemon_still_caps_at_r
         Some(super::POLL)
     );
     assert_eq!(healthy.retries, 0);
+}
+
+#[test]
+fn consent_label_uses_folder_wording_when_zero_files_pending_and_counts_otherwise() {
+    let root = folder_name(Path::new("/"));
+    assert_eq!(root, "/");
+
+    for (files, bytes, folder) in [
+        (0, 0, "home"),
+        (0, 4096, root.as_str()),
+        (1, 0, "home"),
+        (2, 900, "nas"),
+    ] {
+        let label = consent_label(files, bytes, folder);
+        if files == 0 {
+            assert_eq!(
+                label,
+                rust_i18n::t!("Index everything in %{folder}", folder = folder)
+            );
+            assert!(!label.contains(&count_u64("files", 0)));
+            assert!(!label.contains(&file_size(0)));
+        } else {
+            assert_eq!(
+                label,
+                rust_i18n::t!(
+                    "Index %{files} (%{size}) in %{folder}",
+                    files = count_u64("files", files),
+                    size = file_size(bytes),
+                    folder = folder
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn consent_detail_uses_gravest_caution_and_empty_when_none() {
+    let cases: &[(&[Caution], String)] = &[
+        (
+            &[Caution::Root, Caution::Home, Caution::Size],
+            tr("The whole file system"),
+        ),
+        (
+            &[Caution::Home, Caution::Size],
+            tr("Your whole home folder"),
+        ),
+        (
+            &[Caution::Network, Caution::Size],
+            tr("A network share: every file is read over the network"),
+        ),
+        (&[], String::new()),
+    ];
+    for (why, expected) in cases {
+        assert_eq!(consent_detail(why), *expected, "{why:?}");
+    }
 }
