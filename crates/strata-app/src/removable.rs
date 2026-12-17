@@ -290,29 +290,24 @@ async fn folders_inside(
 }
 
 fn start_removable_destinations() {
-    let started = REMOVABLE.with(|cache| {
-        if cache.started.replace(true) {
-            return false;
-        }
-        #[cfg(not(test))]
-        {
-            let monitor = gio::VolumeMonitor::get();
-            monitor.connect_mount_added(|_, _| queue_removable_refresh());
-            monitor.connect_mount_removed(|_, _| queue_removable_refresh());
-            monitor.connect_mount_changed(|_, _| queue_removable_refresh());
-            monitor.connect_volume_added(|_, _| queue_removable_refresh());
-            monitor.connect_volume_removed(|_, _| queue_removable_refresh());
-            monitor.connect_volume_changed(|_, _| queue_removable_refresh());
-            monitor.connect_drive_connected(|_, _| queue_removable_refresh());
-            monitor.connect_drive_disconnected(|_, _| queue_removable_refresh());
-            monitor.connect_drive_changed(|_, _| queue_removable_refresh());
-            let _ = cache.monitor.set(monitor);
-        }
-        true
-    });
-    if started {
-        queue_removable_refresh();
+    if REMOVABLE.with(|cache| cache.started.replace(true)) {
+        return;
     }
+    #[cfg(not(test))]
+    REMOVABLE.with(|cache| {
+        let monitor = gio::VolumeMonitor::get();
+        monitor.connect_mount_added(|_, _| queue_removable_refresh());
+        monitor.connect_mount_removed(|_, _| queue_removable_refresh());
+        monitor.connect_mount_changed(|_, _| queue_removable_refresh());
+        monitor.connect_volume_added(|_, _| queue_removable_refresh());
+        monitor.connect_volume_removed(|_, _| queue_removable_refresh());
+        monitor.connect_volume_changed(|_, _| queue_removable_refresh());
+        monitor.connect_drive_connected(|_, _| queue_removable_refresh());
+        monitor.connect_drive_disconnected(|_, _| queue_removable_refresh());
+        monitor.connect_drive_changed(|_, _| queue_removable_refresh());
+        let _ = cache.monitor.set(monitor);
+    });
+    queue_removable_refresh();
 }
 
 fn queue_removable_refresh() {

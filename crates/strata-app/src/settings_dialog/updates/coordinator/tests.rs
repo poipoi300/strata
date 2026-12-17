@@ -21,9 +21,9 @@ use strata_desktop::{
 
 use super::{
     UPDATE_DUE_INTERVAL, UPDATE_RETRY_INTERVAL, advance_test_clock, available_update,
-    daily_timer_active, force_due_update_check, is_check_in_flight, maybe_run_due_check,
-    schedule_startup_check, set_test_check_hook, set_test_daily_interval, set_test_due_interval,
-    set_test_method_override, shutdown, update_check_due,
+    daily_timer_active, due_check_blocked, force_due_update_check, is_check_in_flight,
+    maybe_run_due_check, schedule_startup_check, set_test_check_hook, set_test_daily_interval,
+    set_test_due_interval, set_test_method_override, shutdown, update_check_due,
 };
 use crate::{
     App,
@@ -147,6 +147,59 @@ fn due_check_respects_24h_ttl_and_forces_first_session_check() {
             && update_check_due(Some(due), due)
     );
     assert!(force_due_update_check(None) && !force_due_update_check(Some(s)));
+}
+
+#[test]
+fn due_check_guard_requires_test_hook_and_blocks_in_flight_or_disabled() {
+    in_proc(
+        "due_check_guard_requires_test_hook_and_blocks_in_flight_or_disabled",
+        || {
+            let mut host = Offscreen::new(UiThread::claim().unwrap(), startup::load_settings());
+            host.start(Initial::Plain(None));
+
+            // Without a test hook, due checks stay blocked so tests never hit the network.
+            assert!(due_check_blocked(host.app()));
+            host.runtime().update(|a, _| maybe_run_due_check(a));
+            pump(&mut host, 40);
+            assert!(!is_check_in_flight());
+
+            // Installing the hook unblocks due checks until one is in flight.
+            let calls = install_hook(UpdateMethod::InPlace);
+            assert!(!due_check_blocked(host.app()));
+            host.runtime().update(|a, _| maybe_run_due_check(a));
+            wait(&mut host, |_| calls.borrow().len() == 1);
+            assert!(is_check_in_flight() && due_check_blocked(host.app()));
+
+            // Repeated due checks while in flight are ignored.
+            host.runtime().update(|a, _| maybe_run_due_check(a));
+            pump(&mut host, 40);
+            assert_eq!(calls.borrow().len(), 1);
+
+            // Completing the check unblocks again, unless auto-updates are off, the hook is
+            // removed, or the updater is disabled.
+            calls.borrow()[0].4.send(UpdateCheck::UpToDate).unwrap();
+            wait(&mut host, |_| !is_check_in_flight());
+            assert!(!due_check_blocked(host.app()));
+
+            host.runtime()
+                .update(|a, _| shell::saved(a).change(|s| s.check_for_updates = false));
+            assert!(due_check_blocked(host.app()));
+
+            host.runtime()
+                .update(|a, _| shell::saved(a).change(|s| s.check_for_updates = true));
+            assert!(!due_check_blocked(host.app()));
+
+            set_test_check_hook(None);
+            assert!(due_check_blocked(host.app()));
+
+            let _ = install_hook(UpdateMethod::InPlace);
+            assert!(!due_check_blocked(host.app()));
+
+            disable_updater_for_test();
+            assert!(due_check_blocked(host.app()));
+            shutdown();
+        },
+    );
 }
 
 #[test]

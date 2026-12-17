@@ -389,20 +389,19 @@ pub(super) fn maybe_run_due_check(app: &mut App) {
 }
 
 fn due_check_blocked(app: &App) -> bool {
-    if !auto_updates_supported_for(app) || !shell::live_update_preferences(app).0 {
-        return true;
-    }
-    COORDINATOR.with(|c| {
-        let coord = c.borrow();
-        if coord.check_in_flight {
-            return true;
-        }
-        #[cfg(test)]
-        if coord.test_check_hook.is_none() {
-            return true;
-        }
-        false
-    })
+    !auto_updates_supported_for(app)
+        || !shell::live_update_preferences(app).0
+        || COORDINATOR.with(|c| {
+            let coord = c.borrow();
+            #[cfg(test)]
+            {
+                coord.check_in_flight || coord.test_check_hook.is_none()
+            }
+            #[cfg(not(test))]
+            {
+                coord.check_in_flight
+            }
+        })
 }
 
 fn begin_due_check(requested_channel: Channel) -> u64 {
