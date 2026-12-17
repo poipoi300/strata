@@ -104,6 +104,8 @@ catalog! {
         CUSTOM_ACTION_10: Command "custom_action.10" => default [], tenxer [];
     }
     unlisted {
+        FILTER_CONTENTS: Command "filter_contents" = Binding::ctrl_shift(Key::f),
+            live in default;
         /// While type-to-search is on, **/** opens the filter without typing.
         FILTER_SLASH: Command "type_to_search_filter" = Binding::plain(Key::slash),
             live in default;

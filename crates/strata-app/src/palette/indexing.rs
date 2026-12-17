@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Ctrl+K's Contents mode indexes the folder it opens over: whatever media-index hasn't indexed
-//! there yet, its progress in files and bytes on the folder's heading.
+//! Contents search indexes the folder it opens over and follows its progress in files and bytes.
 //!
 //! The daemon owns each request. Each opening asks it to index the folder without waiting, then
 //! follows the request it names, new or joined, by id in `status`: only the daemon's answer to
@@ -21,11 +20,11 @@ use rune::Tx;
 use strata_components::search_palette::{PaletteItem, RowKind};
 use strata_core::i18n::{count_u64, file_size, integer, tr};
 use strata_fs::services::content_search::{
-    Asked, Caution, ContentError, ContentStatus, IndexRun, RequestState,
+    Asked, Caution, ContentError, ContentIndex, ContentStatus, IndexRun, RequestState,
 };
 use strata_kit::icons::IconName;
 
-use crate::App;
+use crate::{App, slots::Later};
 
 #[cfg(test)]
 mod tests;
@@ -158,7 +157,7 @@ impl Followed {
 }
 
 #[derive(Default)]
-pub(super) struct Indexing {
+pub(crate) struct Indexing {
     here: Option<Here>,
     /// When to call the daemon next.
     due: Option<Instant>,
@@ -168,12 +167,16 @@ pub(super) struct Indexing {
 
 impl Indexing {
     /// The folder Contents mode searches first.
-    pub(super) fn folder(&self) -> Option<&Path> {
+    pub(crate) fn folder(&self) -> Option<&Path> {
         self.here.as_ref().map(Here::folder)
     }
 
     pub(super) fn state(&self) -> Option<&Folder> {
         self.here.as_ref().map(|here| &here.state)
+    }
+
+    pub(crate) fn close(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -424,33 +427,68 @@ fn current_folder(app: &App) -> Option<PathBuf> {
 /// Only the daemon's answer asks the user, or says which folders the opening searches.
 pub(super) fn open(app: &mut App) {
     let listed = current_folder(app);
-    let indexing = &mut app.palette.contents.indexing;
-    let Some(listed) = listed else {
-        indexing.here = None;
-        indexing.due = None;
-        return;
-    };
-    let before = indexing.here.take().filter(|here| here.listed == listed);
-    let state = before.map(|here| here.state).filter(|state| {
-        matches!(
-            state,
-            Folder::Indexed | Folder::Indexing(_) | Folder::Paused
-        )
-    });
-    indexing.here = Some(Here {
-        token: ticket(),
-        listed,
-        roots: None,
-        ask: true,
-        prompted: HashSet::new(),
-        row_confirmed: false,
-        state: state.unwrap_or(Folder::Checking),
-        followed: None,
-        retries: 0,
-        recovery: None,
-        quiet: false,
-    });
-    indexing.due = Some(Instant::now());
+    app.palette.contents.indexing.open(listed);
+}
+
+impl Indexing {
+    pub(crate) fn open(&mut self, listed: Option<PathBuf>) {
+        let Some(listed) = listed else {
+            self.close();
+            return;
+        };
+        let before = self.here.take().filter(|here| here.listed == listed);
+        let state = before.map(|here| here.state).filter(|state| {
+            matches!(
+                state,
+                Folder::Indexed | Folder::Indexing(_) | Folder::Paused
+            )
+        });
+        self.here = Some(Here {
+            token: ticket(),
+            listed,
+            roots: None,
+            ask: true,
+            prompted: HashSet::new(),
+            row_confirmed: false,
+            state: state.unwrap_or(Folder::Checking),
+            followed: None,
+            retries: 0,
+            recovery: None,
+            quiet: false,
+        });
+        self.due = Some(Instant::now());
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Owner {
+    Palette,
+    ColumnFilter,
+}
+
+impl Owner {
+    fn parts(self, app: &mut App) -> (&mut Indexing, &ContentIndex, &Later<App>) {
+        match self {
+            Self::Palette => (
+                &mut app.palette.contents.indexing,
+                &app.palette.contents.index,
+                &app.palette.later,
+            ),
+            Self::ColumnFilter => crate::filter::contents::index_parts(app),
+        }
+    }
+
+    fn updated(self, app: &mut App, search: bool, tx: &mut Tx) -> bool {
+        match self {
+            Self::Palette => {
+                if search {
+                    super::contents::search_again(app);
+                }
+                super::contents::shown_again(app, tx)
+            }
+            Self::ColumnFilter => crate::filter::contents::index_updated(app, search, tx),
+        }
+    }
 }
 
 /// What a call to the daemon answered.
@@ -477,7 +515,11 @@ fn failure(error: &ContentError) -> String {
 /// One frame while Contents mode shows: asks the daemon to index the folder, or reads `status`
 /// for the request it named or while the folder waits for the user, when due.
 pub(super) fn poll(app: &mut App, tx: &mut Tx) {
-    let indexing = &mut app.palette.contents.indexing;
+    drive(app, Owner::Palette, tx);
+}
+
+pub(crate) fn drive(app: &mut App, owner: Owner, tx: &mut Tx) {
+    let (indexing, index, later) = owner.parts(app);
     let (Some(here), Some(due)) = (&indexing.here, indexing.due) else {
         return;
     };
@@ -493,8 +535,8 @@ pub(super) fn poll(app: &mut App, tx: &mut Tx) {
     let ask = here.ask.then(|| (here.listed.clone(), here.confirmed()));
     indexing.due = None;
     indexing.calling = Some(token);
-    let index = app.palette.contents.index.clone();
-    let later = app.palette.later.clone();
+    let index = index.clone();
+    let later = later.clone();
     glib::MainContext::default().spawn_local(async move {
         let asking = ask.as_ref().map(|(_, confirmed)| confirmed.clone());
         let answer = gio::spawn_blocking(move || match ask {
@@ -509,14 +551,14 @@ pub(super) fn poll(app: &mut App, tx: &mut Tx) {
             Some(confirmed) => Answer::Asked(Err(stopped()), confirmed),
             None => Answer::Read(Err(stopped())),
         });
-        later.then(move |app: &mut App, tx: &mut Tx| landed(app, token, answer, tx));
+        later.then(move |app: &mut App, tx: &mut Tx| landed(app, owner, token, answer, tx));
         crate::host::queues::wake_pending();
     });
 }
 
 /// The daemon answered the opening `token`'s call.
-fn landed(app: &mut App, token: u64, answer: Answer, tx: &mut Tx) -> bool {
-    let indexing = &mut app.palette.contents.indexing;
+fn landed(app: &mut App, owner: Owner, token: u64, answer: Answer, tx: &mut Tx) -> bool {
+    let (indexing, _, _) = owner.parts(app);
     if indexing.calling == Some(token) {
         indexing.calling = None;
     }
@@ -544,28 +586,30 @@ fn landed(app: &mut App, token: u64, answer: Answer, tx: &mut Tx) -> bool {
     if let Some(after) = next {
         tx.wake_after(after);
     }
-    if search {
-        super::contents::search_again(app);
-    }
-    super::contents::shown_again(app, tx)
+    owner.updated(app, search, tx)
 }
 
 /// The user agreed to index the folder the daemon asked about: it is asked again, confirming
 /// the folders it named.
 pub(super) fn agree(app: &mut App, tx: &mut Tx) -> bool {
-    let indexing = &mut app.palette.contents.indexing;
-    let Some(here) = indexing.here.as_mut() else {
-        return false;
-    };
-    let Folder::Waiting { roots, .. } = &here.state else {
-        return false;
-    };
-    let roots = set(roots);
-    AGREED.with_borrow_mut(|agreed| agreed.insert(roots));
-    (here.state, here.ask) = (Folder::Indexing(None), true);
-    indexing.due = Some(Instant::now());
-    tx.wake_after(Duration::ZERO);
-    super::contents::shown_again(app, tx)
+    app.palette.contents.indexing.agree(tx) && super::contents::shown_again(app, tx)
+}
+
+impl Indexing {
+    pub(crate) fn agree(&mut self, tx: &mut Tx) -> bool {
+        let Some(here) = self.here.as_mut() else {
+            return false;
+        };
+        let Folder::Waiting { roots, .. } = &here.state else {
+            return false;
+        };
+        let roots = set(roots);
+        AGREED.with_borrow_mut(|agreed| agreed.insert(roots));
+        (here.state, here.ask) = (Folder::Indexing(None), true);
+        self.due = Some(Instant::now());
+        tx.wake_after(Duration::ZERO);
+        true
+    }
 }
 
 /// The folder's last path component, or the whole path for the root.
@@ -591,7 +635,7 @@ pub(super) fn fraction(run: &IndexRun) -> f32 {
 }
 
 /// A run's progress in files and bytes: `120 of 450 files · 1.2 GB of 3.4 GB`.
-pub(super) fn progress(run: &IndexRun) -> String {
+pub(crate) fn progress(run: &IndexRun) -> String {
     rust_i18n::t!(
         "%{done} of %{files} · %{done_size} of %{size}",
         done = integer(run.done_files),
@@ -631,36 +675,55 @@ fn consent_detail(why: &[Caution]) -> String {
 /// The rows that head the folder's results: its heading, and the action to agree to index it
 /// while it waits. `quiet` leaves the heading out once there is nothing to say (an empty query).
 pub(super) fn rows(app: &App, quiet: bool) -> Vec<PaletteItem> {
-    let Some(here) = &app.palette.contents.indexing.here else {
+    let indexing = &app.palette.contents.indexing;
+    let Some(here) = &indexing.here else {
         return Vec::new();
     };
-    let name = folder_name(&here.listed);
-    let (detail, progress) = match &here.state {
-        Folder::Checking => (tr("Checking what to index…"), None),
-        Folder::Waiting { .. } => (tr("Not indexed"), None),
-        Folder::Indexing(None) => (tr("Indexing…"), Some(0.0)),
-        Folder::Indexing(Some(run)) => (
-            rust_i18n::t!("Indexing %{progress}", progress = progress(run)).into_owned(),
-            Some(fraction(run)),
-        ),
-        Folder::Paused => (tr("Paused"), None),
-        Folder::Indexed if quiet => return Vec::new(),
-        Folder::Indexed => (String::new(), None),
-        Folder::Failed(message) => (message.clone(), None),
+    let Some((detail, progress)) = indexing.summary(quiet) else {
+        return Vec::new();
     };
-    let label = rust_i18n::t!("In %{folder}", folder = name);
+    let label = rust_i18n::t!("In %{folder}", folder = folder_name(&here.listed));
     let heading = PaletteItem::heading(HERE, label, detail).kind(RowKind::Heading { progress });
-    let Folder::Waiting {
-        files, bytes, why, ..
-    } = &here.state
-    else {
+    let Some((label, detail)) = indexing.consent() else {
         return vec![heading];
     };
-    let label = consent_label(*files, *bytes, &name);
-    let detail = consent_detail(why);
     let agree = PaletteItem::new(AGREE, label, detail)
         .kind(RowKind::Action)
         .icon(IconName::Play)
         .icon_key(IconName::Play.id());
     vec![heading, agree]
+}
+
+impl Indexing {
+    pub(crate) fn summary(&self, quiet: bool) -> Option<(String, Option<f32>)> {
+        Some(match self.state()? {
+            Folder::Checking => (tr("Checking what to index…"), None),
+            Folder::Waiting { .. } => (tr("Not indexed"), None),
+            Folder::Indexing(None) => (tr("Indexing…"), Some(0.0)),
+            Folder::Indexing(Some(run)) => (
+                rust_i18n::t!("Indexing %{progress}", progress = progress(run)).into_owned(),
+                Some(fraction(run)),
+            ),
+            Folder::Paused => (tr("Paused"), None),
+            Folder::Indexed if quiet => return None,
+            Folder::Indexed => (String::new(), None),
+            Folder::Failed(message) => (message.clone(), None),
+        })
+    }
+
+    pub(crate) fn wants_consent(&self) -> bool {
+        matches!(self.state(), Some(Folder::Waiting { .. }))
+    }
+
+    pub(crate) fn consent(&self) -> Option<(String, String)> {
+        let here = self.here.as_ref()?;
+        let Folder::Waiting {
+            files, bytes, why, ..
+        } = &here.state
+        else {
+            return None;
+        };
+        let name = folder_name(&here.listed);
+        Some((consent_label(*files, *bytes, &name), consent_detail(why)))
+    }
 }

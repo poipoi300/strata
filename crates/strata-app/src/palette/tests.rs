@@ -21,6 +21,8 @@ use crate::{
 
 const MODULE: &str = "palette::tests";
 
+mod column_contents;
+
 fn ctrl() -> Mods {
     Mods {
         ctrl: true,

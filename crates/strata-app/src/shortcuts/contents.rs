@@ -348,6 +348,11 @@ const DEFAULT_TOOLS: &[Shortcut] = &[
     row(One(FILTER.shown()), "Filter the current pane"),
     within(
         "%{keys} in a filter",
+        One(FILTER_CONTENTS.shown()),
+        "Switch between name and content filtering",
+    ),
+    within(
+        "%{keys} in a filter",
         One(FILTER_DESCEND.shown()),
         "Enter the first matching folder",
     ),

@@ -337,7 +337,7 @@ fn answered(
             }
             match mode {
                 ContentMode::Exact => app.palette.state.fail(generation, message),
-                ContentMode::Hybrid => failed(app, generation, message, tx),
+                ContentMode::Hybrid | ContentMode::Semantic => failed(app, generation, message, tx),
             }
         }
         // The hybrid search still answers.
@@ -356,7 +356,7 @@ fn show(app: &mut App, (generation, mode): (u64, ContentMode), found: Found, tx:
             (asked, Some(failure)) if *asked == generation => (true, Some(failure.clone())),
             _ => (false, None),
         },
-        ContentMode::Hybrid => {
+        ContentMode::Hybrid | ContentMode::Semantic => {
             contents.hybrid = (generation, None);
             (true, None)
         }

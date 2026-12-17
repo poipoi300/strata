@@ -119,7 +119,10 @@ Shortcuts follow the key's label first, then its physical position:
   Strata command takes a plain digit or punctuation key, so the first key of a
   syllable reaches the input method and the composition then sees the rest. New
   bindings on these keys must keep it that way.
-- **A filter's `/` is read after the input method.** In the **Ctrl+F** filter
+- **Ctrl+Shift+F** switches the open Columns filter between names and file
+  contents when **Search file contents** is enabled. **Tab** moves from the
+  filter field to the column.
+- **A filter's `/` is read after the input method.** In the name filter
   and the 10xer **f** prompt, **/** enters a matching folder. It is the
   one exception to recognizing commands from key presses, never from typed
   text: the key goes to the field's input method like any other, and a lone `/`

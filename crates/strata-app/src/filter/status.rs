@@ -23,6 +23,9 @@ pub(crate) fn status(app: &App) -> Option<String> {
             .is_partial()
             .then(|| app.filter.coverage.message());
         if results(app).source.is_empty() {
+            if super::contents::active(app) {
+                return super::contents::empty_status(app);
+            }
             if app.filter.session.awaiting() {
                 return Some(tr("Searching…"));
             }

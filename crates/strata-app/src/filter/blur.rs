@@ -12,6 +12,7 @@ use crate::{
 fn in_filtered_column(app: &App, depth: usize, focused: Option<&str>) -> bool {
     let field = bar(app).field_key();
     focused == Some(field.as_str())
+        || super::contents::control_focused(focused)
         || (focused == Some(crate::columns::VIEW) && app.columns.active() == depth)
         || focused.is_some_and(|key| crate::pane_header::is_column_control(app, depth, key))
 }
